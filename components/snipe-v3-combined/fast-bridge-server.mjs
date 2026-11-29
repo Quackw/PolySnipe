@@ -1,8 +1,9 @@
 // Optional Unix endpoint. Import is inert; start only with explicit enablement.
-// SSH forced-command access must terminate at this one socket, never a shell.
+// SSH forced-command access terminates at a fixed private socket.
 import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
+import { privateDirectory, readPrivateFile } from './private-files.mjs';
 import { createBBridgeReceiver } from '../snipe-v3-readiness/b-bridge.mjs';
 import { serveBChannel } from '../snipe-v3-readiness/bridge-stream.mjs';
 export function startFastBridge({
@@ -13,7 +14,9 @@ export function startFastBridge({
   owner,
   onState = () => {},
   getWallets = null,
-  healthEnabled = false
+  healthEnabled = false,
+  replayTtlMs = 0,
+  slot = null
 }) {
   if (
     typeof directory !== 'string' ||
@@ -24,28 +27,19 @@ export function startFastBridge({
     path.basename(keyPath) !== 'bridge.key'
   )
     throw Error('BRIDGE_PATH_INVALID');
-  const dir = fs.lstatSync(directory);
-  if (!dir.isDirectory() || dir.isSymbolicLink() || dir.uid !== process.getuid() || (dir.mode & 0o077) !== 0)
-    throw Error('BRIDGE_PRIVATE_DIRECTORY_REQUIRED');
-  const fd = fs.openSync(keyPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-  let key;
+  privateDirectory(directory);
+  const socketPath = bridgeSocketPath(directory, slot);
   try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o077) !== 0 || st.size !== 32)
-      throw Error('BRIDGE_PRIVATE_KEY_REQUIRED');
-    key = fs.readFileSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  const socketPath = path.join(directory, 'rtds-b-ingress.sock');
-  if (fs.existsSync(socketPath)) {
-    key.fill(0);
+    fs.lstatSync(socketPath);
     throw Error('BRIDGE_SOCKET_ALREADY_EXISTS');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
   }
+  const key = readPrivateFile(keyPath, 32);
   let channel = null,
     closed = false,
     ownInode = null;
-  const receiver = createBBridgeReceiver({ runId, scopeFingerprint, key, owner });
+  const receiver = createBBridgeReceiver({ runId, scopeFingerprint, key, owner, replayTtlMs });
   key.fill(0);
   const server = net.createServer((socket) => {
     if (closed || channel) {
@@ -100,7 +94,14 @@ export function startFastBridge({
   return Object.freeze({
     ready,
     close,
+    closeChannel: () => channel?.close(),
+    status: () => channel?.status() ?? { state: 'CLOSED' },
     syncScope: (wallets) => channel?.syncScope(wallets) ?? false,
     health: () => channel?.status().peer_health ?? { state: 'UNKNOWN', reason: 'B_NOT_CONNECTED' }
   });
+}
+
+export function bridgeSocketPath(directory, slot) {
+  if (![null, '0', '1'].includes(slot)) throw Error('BRIDGE_SLOT_INVALID');
+  return path.join(directory, slot === null ? 'rtds-b-ingress.sock' : `rtds-b-ingress-${slot}.sock`);
 }

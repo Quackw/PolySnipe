@@ -5,13 +5,7 @@ import { isRetryableSqliteLock } from './sqlite-lock.mjs';
 
 export const MAX_TRACKED_ACK_IDS = 4096;
 
-export function createSendOnce(
-  db,
-  { root, ownerIds, recipientMap, insert, now = Date.now, dynamicProtected = false }
-) {
-  const file = path.join(root, 'send-once-canary.json');
-  const rollbackFile = path.join(root, 'SEND_ONCE_ROLLBACK');
-  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+export function validateSendOnceConfig(config, ownerIds, dynamicProtected) {
   const expanded = config.version === 2;
   if (dynamicProtected && !expanded) throw Error('send_once_dynamic_requires_expanded_scope');
   if (
@@ -39,6 +33,17 @@ export function createSendOnce(
   )
     throw Error('send_once_scope_config_invalid');
   const pairs = new Set((config.subscriptions || []).map((s) => s.wallet + '|' + s.recipient));
+  return { expanded, pairs };
+}
+
+export function createSendOnce(
+  db,
+  { root, ownerIds, recipientMap, insert, now = Date.now, dynamicProtected = false }
+) {
+  const file = path.join(root, 'send-once-canary.json');
+  const rollbackFile = path.join(root, 'SEND_ONCE_ROLLBACK');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const { expanded, pairs } = validateSendOnceConfig(config, ownerIds, dynamicProtected);
   if (expanded && !dynamicProtected) {
     if (pairs.size !== config.subscriptions.length) throw Error('send_once_scope_missing');
     const missing = config.subscriptions.filter(

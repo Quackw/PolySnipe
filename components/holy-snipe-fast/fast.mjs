@@ -3,12 +3,10 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { randomUUID, randomBytes, createHmac } from 'node:crypto';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
-import { RtdsPeer } from '../snipe-rtds-resilient/connection.mjs';
-import { BufferedRtdsSocket } from '../snipe-rtds-resilient/buffered-socket.mjs';
 import { ensureIngressIndexes } from '../snipe-rtds-resilient/ingress-indexes.mjs';
 import { createIngressControl } from '../snipe-v3-combined/ingress-control.mjs';
 import { createDirectAdmissionGate } from '../snipe-rtds-resilient/fast-direct-gate.mjs';
-import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalTrade, eventKey, formatAlert, normalizeAddress } from './identity.mjs';
 import {
   cacheKeys,
@@ -29,7 +27,17 @@ import { createSendOnce } from './send-once.mjs';
 import { createRedeem } from './redeem.mjs';
 import { createRedeemEligibility } from '../snipe-v3-readiness/redeem-eligibility.mjs';
 import { createFastBridgeOwner } from '../snipe-v3-combined/fast-bridge-owner.mjs';
-import { startFastBridge } from '../snipe-v3-combined/fast-bridge-server.mjs';
+import { bridgeSocketPath } from '../snipe-v3-combined/fast-bridge-server.mjs';
+import { readReplayTtl } from '../snipe-v3-readiness/b-replay.mjs';
+import { openFastHandoff, requestIsLive } from './fast-handoff.mjs';
+import {
+  selectActiveSubscriptions,
+  validateDualScope,
+  checkHandoffDbFile,
+  readHandoffScope
+} from './fast-preflight.mjs';
+import { createFastA, createFastEndpoint, stageA, readyA, waitUntil } from './warm-fast-inputs.mjs';
+import { checkPrivateFile } from '../snipe-v3-combined/private-files.mjs';
 import { reconnectBoundary, inReconnectOverlap, recordOverlap } from './reconnect-boundary.mjs';
 
 if (process.env.POLYSNIPE_FAST_ENABLE !== '1') throw Error('FAST_OPERATOR_ENABLE_REQUIRED');
@@ -51,6 +59,11 @@ const ACK_START_MS = Date.now(),
   ACK_RUN_ID = 'fast-ack-' + ACK_START_MS,
   ACK_SALT = randomBytes(32);
 const ACK_FILE = path.join(ROOT, ACK_RUN_ID + '.jsonl');
+const slot = process.env.POLYSNIPE_FAST_HANDOFF_SLOT ?? null;
+const replayTtlMs = readReplayTtl();
+const resilientMode = process.env.FAST_RTDS_RESILIENT === '1';
+const bRequested = resilientMode && process.env.FAST_RTDS_B_ENABLED === '1';
+const bDisabled = path.join(ROOT, 'RTDS_B_DISABLED');
 const RTDS = 'wss://ws-live-data.polymarket.com/';
 const token = process.env.TELEGRAM_BOT_TOKEN;
 const expected = (process.env.EXPECTED_TELEGRAM_USERNAME ?? '').trim().replace(/^@/, '').toLowerCase();
@@ -79,16 +92,44 @@ async function verifyBot() {
   const result = await telegram('getMe', {});
   if (result.kind !== 'OK' || result.value?.result?.username?.toLowerCase() !== expected)
     throw Error('bot_identity_mismatch');
+  return result.value.result;
+}
+
+function enabledMarker() {
+  try {
+    return fs.existsSync(STOP) ? 0 : fs.statSync(ENABLE).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function removeStaleSlotSocket() {
+  // Only the process holding the per-slot kernel lock can use this pathname.
+  const socket = bridgeSocketPath(path.join(ROOT, 'rtds-b-private'), slot);
+  try {
+    const st = fs.lstatSync(socket);
+    if (!st.isSocket() || st.uid !== process.getuid() || (st.mode & 0o777) !== 0o600)
+      throw Error('BRIDGE_SOCKET_INVALID');
+    fs.unlinkSync(socket);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
 }
 
 if (process.argv[2] === 'test-owner1') {
   const owner = process.env.OWNER_TELEGRAM_USER_IDS?.split(',')[0];
   if (!/^\d{4,15}$/.test(owner || '')) throw Error('owner_not_configured');
-  await verifyBot();
-  const result = await telegram('sendMessage', { chat_id: owner, text: 'PolySnipe FAST connection test.' });
-  console.log(JSON.stringify({ test_message: result.kind, status: result.status }));
-  if (result.kind !== 'OK') process.exitCode = 1;
-} else if (process.argv.length > 2) {
+  const handoff = openFastHandoff({ root: ROOT, Database });
+  try {
+    if (!handoff.take((_previous, route) => route === null)) throw Error('FAST_WRITER_BUSY');
+    await verifyBot();
+    const result = await telegram('sendMessage', { chat_id: owner, text: 'PolySnipe FAST connection test.' });
+    console.log(JSON.stringify({ test_message: result.kind, status: result.status }));
+    if (result.kind !== 'OK') process.exitCode = 1;
+  } finally {
+    handoff.close();
+  }
+} else if (process.argv.length > 3 || (process.argv[2] && process.argv[2] !== '--standby')) {
   throw Error('invalid_command');
 } else {
   const ownerIds = (process.env.OWNER_TELEGRAM_USER_IDS ?? '')
@@ -98,9 +139,165 @@ if (process.argv[2] === 'test-owner1') {
     .map(Number)
     .filter((id) => Number.isSafeInteger(id) && id > 0);
   if (!ownerIds.length) throw Error('owners_not_configured');
-  const ownerPlaceholders = ownerIds.map(() => '?').join(',');
-  await verifyBot();
+  const standby = process.argv[2] === '--standby';
+  if (standby && slot === null) throw Error('FAST_HANDOFF_SLOT_REQUIRED');
+  if (
+    slot !== null &&
+    (!bRequested || !replayTtlMs || recoveryEnabled || process.env.POLYSNIPE_REDEEM_ENABLE === '1')
+  )
+    throw Error('FAST_HANDOFF_REQUIRES_DUAL_RTDS_REPLAY_RECOVERY_REDEEM_OFF');
+  const handoff = openFastHandoff({ root: ROOT, Database, slot });
+  const route = handoff.route();
+  const previousOwner = handoff.readOwner();
+  const warming = standby && (route !== slot || previousOwner?.committed_slot !== slot);
+  let takeover = null;
+  if (!warming) {
+    if (
+      slot !== null &&
+      route === null &&
+      fs.existsSync(bridgeSocketPath(path.join(ROOT, 'rtds-b-private'), null))
+    )
+      throw Error('FAST_HANDOFF_LEGACY_BRIDGE_PRESENT');
+    takeover = handoff.take((previous, selected) => {
+      if (slot === null) return selected === null;
+      if (previous?.phase === 'RELEASED' && requestIsLive(previous.request)) return false;
+      const initialSlot =
+        slot === '0' &&
+        !standby &&
+        (selected === null ||
+          (selected === slot && previous?.slot === slot && previous.committed_slot === null));
+      return initialSlot || (selected === slot && previous?.committed_slot === slot);
+    });
+    if (!takeover) throw Error('FAST_WRITER_BUSY_OR_WRONG_SLOT');
+  }
+  if (slot !== null) removeStaleSlotSocket();
+  const botInfo = await verifyBot();
+  process.env.SQLITE_PATH = DB_PATH;
+  const [{ AppRepository }, { createTelegramBot }, { DefaultPolymarketClient }, { loadConfig }] =
+    await Promise.all([
+      import('../snipe-v2-runtime/src/db/repository.js'),
+      import('../snipe-v2-runtime/src/bot.js'),
+      import('../snipe-v2-runtime/src/apis/polymarket.js'),
+      import('../snipe-v2-runtime/src/config.js')
+    ]);
+  const menuConfig = loadConfig();
+  if (menuConfig.expectedTelegramUsername !== expected || menuConfig.sqlitePath !== DB_PATH)
+    throw Error('menu_config_invalid');
+  const scopePin = process.env.FAST_DUAL_SCOPE_SHA256;
+  const handoffScope = (db) =>
+    readHandoffScope({
+      root: ROOT,
+      db,
+      ownerIds,
+      botId: botInfo.id,
+      ttl: replayTtlMs,
+      pin: scopePin,
+      enabled: enabledMarker()
+    });
+
+  let preparedBridge = null;
+  let preparedA = null;
+  let promotion = null;
+  let standbyScope = null;
+  let stageCurrentA = false;
+  let getBridgeWallets = () => standbyScope.wallets;
+  let onBridgeState = () => {};
+  let onAOpen = () => {};
+  const aStage = stageA();
+  let onAFrame = (...frame) => {
+    if (stageCurrentA) aStage.add(frame, new Set(standbyScope.wallets));
+  };
+
+  if (warming) {
+    const webhook = await telegram('getWebhookInfo', {});
+    if (webhook.kind !== 'OK' || webhook.value?.result?.url !== '')
+      throw Error('FAST_HANDOFF_WEBHOOK_CONFLICT');
+    checkPrivateFile(BACKLOG_CLEARED);
+    checkHandoffDbFile(DB_PATH);
+    const reader = new Database(DB_PATH, { readonly: true, fileMustExist: true, timeout: 0 });
+    reader.pragma('query_only = ON');
+    let tick;
+    try {
+      if (reader.pragma('quick_check', { simple: true }) !== 'ok')
+        throw Error('FAST_HANDOFF_DB_CHECK_FAILED');
+      standbyScope = handoffScope(reader);
+      preparedBridge = createFastEndpoint({
+        root: ROOT,
+        slot,
+        cfg: standbyScope.cfg,
+        scopeFingerprint: standbyScope.scopeFingerprint,
+        replayTtlMs,
+        getWallets: () => getBridgeWallets(),
+        onState: (value) => onBridgeState(value)
+      });
+      const proofSignature = standbyScope.signature;
+      await preparedBridge.proveScope(standbyScope.wallets);
+      preparedA = createFastA({
+        onOpen: (...args) => onAOpen(...args),
+        onActivity: (...args) => onAFrame(...args)
+      });
+      preparedA.start();
+      tick = setInterval(() => preparedA.tick(), 100);
+      const deadline = performance.now() + 300_000;
+      let ready = false;
+      while (performance.now() < deadline) {
+        const old = handoff.readOwner();
+        const ticket = handoff.readRequest();
+        standbyScope = handoffScope(reader);
+        const localReady = standbyScope.signature === proofSignature && readyA(preparedA) && aStage.ok();
+        const eligible =
+          requestIsLive(ticket) &&
+          ticket.to === handoff.generation &&
+          ticket.signature === proofSignature &&
+          old?.generation === ticket.from;
+        stageCurrentA = Boolean(eligible);
+        const readyForHandoff =
+          localReady &&
+          ((old?.phase === 'ACTIVE' &&
+            old.bridge_ok &&
+            old.signature === proofSignature &&
+            Date.now() - old.at_ms <= 2000 &&
+            Date.now() >= old.at_ms) ||
+            (eligible && ['DRAINING', 'RELEASED'].includes(old.phase)));
+        handoff.publishReady(readyForHandoff ? proofSignature : null);
+        if (readyForHandoff !== ready) {
+          ready = readyForHandoff;
+          console.log(ready ? 'READY_FOR_HANDOFF' : 'FAST_HANDOFF_STANDBY_WAIT');
+        }
+        if (readyForHandoff && eligible && old.phase === 'RELEASED') {
+          takeover = handoff.take(
+            (previous, selected) =>
+              requestIsLive(ticket) &&
+              previous?.phase === 'RELEASED' &&
+              previous.generation === ticket.from &&
+              selected === previous.slot &&
+              previous.request?.to === handoff.generation
+          );
+          if (takeover) {
+            promotion = ticket;
+            break;
+          }
+        }
+        await delay(100);
+      }
+      if (!takeover) throw Error('FAST_HANDOFF_STANDBY_TIMEOUT');
+    } finally {
+      clearInterval(tick);
+      reader.close();
+      if (!takeover) {
+        handoff.publishReady(null);
+        preparedA?.stop('FAST_HANDOFF_STANDBY_FAILED');
+        preparedBridge?.bridge.close();
+        handoff.close();
+      }
+    }
+  }
+
   const db = new Database(DB_PATH);
+  let ingesting = true;
+  let preparedAValidated = !promotion;
+  let allowClaims = slot === null;
+  let exiting = false;
   const trace = createTrace(ROOT, Database, { policy: 'SEND_ONCE_OWNER_SCOPE_RECOVERY_OFF' });
   const boundaryStats = {
     canary: true,
@@ -141,9 +338,11 @@ if (process.argv[2] === 'test-owner1') {
   if (!db.pragma('table_info(deliveries)').some((column) => column.name === 'send_started_at_ms')) {
     db.exec('ALTER TABLE deliveries ADD COLUMN send_started_at_ms INTEGER');
   }
-  db.prepare(`UPDATE deliveries SET state='DELIVERY_UNKNOWN',claim_token=NULL,last_error='process_interrupted',
-    possible_duplicate=1,next_at_ms=0
-    WHERE state='SENDING'`).run();
+  const sendingRows = db.prepare("SELECT count(*) AS count FROM deliveries WHERE state='SENDING'");
+  const fenceInterrupted = db.prepare(`UPDATE deliveries SET state='DELIVERY_UNKNOWN',claim_token=NULL,
+    last_error='process_interrupted',possible_duplicate=1,next_at_ms=0 WHERE state='SENDING'`);
+  if (!takeover.clean) fenceInterrupted.run();
+  else if (sendingRows.get().count !== 0) throw Error('FAST_HANDOFF_DIRTY_CLEAN_RELEASE');
   const insert = db.prepare(`INSERT OR IGNORE INTO deliveries
     (event_key,chat_id,wallet,source_timestamp,first_seen_at_ms,message_html,state,next_at_ms)
     VALUES (?,?,?,?,?,?,'PENDING',?)`);
@@ -290,15 +489,8 @@ if (process.argv[2] === 'test-owner1') {
   let recipientMap = new Map();
   const labels = JSON.parse(fs.readFileSync(LABELS, 'utf8'));
   let walletLabels = new Map();
-  const activeSubscriptions = db.prepare(`SELECT s.proxy_address AS wallet,s.telegram_chat_id AS chat_id,
-    s.notify_from_ts,a.name,a.pseudonym,a.profile_slug AS profileSlug
-    FROM subscriptions s JOIN subscribers u ON u.id=s.subscriber_id
-    JOIN tracked_accounts a ON a.proxy_address=s.proxy_address
-    LEFT JOIN access_grants g ON g.telegram_user_id=u.telegram_user_id
-    WHERE u.chat_type='private' AND u.telegram_chat_id=u.telegram_user_id
-      AND (g.telegram_user_id IS NOT NULL OR u.telegram_user_id IN (${ownerPlaceholders}))`);
+  const activeSubscriptions = selectActiveSubscriptions(db, ownerIds);
   const cancelSubscriptionDeliveries = createSubscriptionCancellation(db);
-  const resilientMode = process.env.FAST_RTDS_RESILIENT === '1';
   let guardCurrentScope = null;
   function refreshRecipients() {
     const rows = activeSubscriptions.all(...ownerIds);
@@ -363,18 +555,18 @@ if (process.argv[2] === 'test-owner1') {
   });
   if (recoveryEnabled) recovery.listen();
   // Review-only candidate. Default OFF; deployment requires separate approval.
-  const bRequested = resilientMode && process.env.FAST_RTDS_B_ENABLED === '1';
-  const bDisabled = path.join(ROOT, 'RTDS_B_DISABLED');
-  const sourceBaselines = { A: 0, B: 0 };
-  let peerA = null,
-    peerB = null,
+  let peerA = preparedA,
     peerTick = null;
   let dualAllowed = false,
     scopeFingerprint = null;
-  const dualPairs = new Map();
   let capturedBridgeAdmissions = null,
     bridge = null,
     bridgeState = 'OFF';
+  getBridgeWallets = () => [...watched].sort();
+  onBridgeState = (value) => {
+    bridgeState = value;
+    console.log('[rtdsB] channel=' + value);
+  };
   const ingressControl = createIngressControl({
     mono: () => performance.now(),
     sink: (row) => console.error(JSON.stringify({ rtds_ingress: row }))
@@ -383,38 +575,11 @@ if (process.argv[2] === 'test-owner1') {
     return dualAllowed && !sendOnce.refreshRollback();
   }
   if (resilientMode) {
-    const bytes = fs.readFileSync(path.join(ROOT, 'dual-rtds-scope.json'));
-    const expected = process.env.FAST_DUAL_SCOPE_SHA256;
-    if (
-      !/^[a-f0-9]{64}$/.test(expected ?? '') ||
-      createHash('sha256').update(bytes).digest('hex') !== expected
-    )
-      throw Error('DUAL_SCOPE_PIN');
-    const doc = JSON.parse(bytes),
-      pairs = doc.scope;
-    if (!Array.isArray(pairs) || !pairs.length || pairs.length > 1000 || sendOnce.snapshot().rollback)
-      throw Error('ALL_CURRENT_PROTECTION_REQUIRED');
-    // Map values include the approved per-pair subscription boundary.
-    for (const p of pairs) {
-      if (
-        normalizeAddress(p.wallet) !== p.wallet ||
-        !Number.isSafeInteger(p.recipient) ||
-        p.recipient <= 0 ||
-        !Number.isSafeInteger(p.notify_from_ts) ||
-        p.notify_from_ts < 0
-      )
-        throw Error('DUAL_SCOPE_INVALID');
-      if (!sendOnce.isOriginallyProtected(p.wallet, p.recipient))
-        throw Error('ALL_CURRENT_PROTECTION_REQUIRED');
-      const k = p.wallet + '|' + p.recipient;
-      if (dualPairs.has(k)) throw Error('DUAL_SCOPE_DUPLICATE');
-      dualPairs.set(k, p);
-    }
-    const sorted = [...pairs]
-      .sort((a, b) => a.wallet.localeCompare(b.wallet) || a.recipient - b.recipient)
-      .map(({ wallet, recipient, notify_from_ts }) => ({ wallet, recipient, notify_from_ts }));
-    scopeFingerprint = createHash('sha256').update(JSON.stringify(sorted)).digest('hex');
-    if (doc.fingerprint !== scopeFingerprint) throw Error('DUAL_SCOPE_FINGERPRINT');
+    scopeFingerprint = validateDualScope(
+      fs.readFileSync(path.join(ROOT, 'dual-rtds-scope.json')),
+      scopePin,
+      sendOnce.isOriginallyProtected
+    );
     dualAllowed = true;
     if (!currentScopeSafe()) throw Error('ALL_CURRENT_PROTECTION_REQUIRED');
     let lastPublishedWallets = '';
@@ -463,6 +628,8 @@ if (process.argv[2] === 'test-owner1') {
   };
   const bridgeOwner = createFastBridgeOwner({
     scopeFingerprint: scopeFingerprint ?? '0'.repeat(64),
+    replayTtlMs,
+    isWalletAllowed: (wallet) => watched.has(normalizeAddress(wallet)),
     isReady: () => {
       try {
         return resilientMode && !!enabledAt() && currentScopeSafe();
@@ -470,7 +637,7 @@ if (process.argv[2] === 'test-owner1') {
         return false;
       }
     },
-    dispatch: (envelope, sourceBaseline) => {
+    dispatch: (envelope, sourceBaseline, replay = false) => {
       if (
         !active ||
         envelope?.topic !== 'activity' ||
@@ -482,12 +649,12 @@ if (process.argv[2] === 'test-owner1') {
         return [];
       const raw = JSON.stringify(envelope),
         id = trace.begin(envelope.payload, envelope.topic, envelope.type, raw);
-      trace.stage(id, 'ENVELOPE_OK', { rtds_source: 'B' });
+      trace.stage(id, 'ENVELOPE_OK', { rtds_source: 'B', ...(replay ? { reason: 'B_BUFFER_REPLAY' } : {}) });
       stats.received++;
       lastMessageAt = Date.now();
       capturedBridgeAdmissions = [];
       try {
-        handle(envelope.payload, envelope.topic, envelope.type, raw, id, 'B', sourceBaseline);
+        handle(envelope.payload, envelope.topic, envelope.type, raw, id, 'B', sourceBaseline, replay);
         return capturedBridgeAdmissions;
       } catch {
         stopFast('bridge_handler_error');
@@ -497,57 +664,38 @@ if (process.argv[2] === 'test-owner1') {
       }
     }
   });
-  function makeDirectPeer(source) {
-    return new RtdsPeer({
-      source,
-      continuous: true,
-      mono: () => performance.now(),
-      wall: Date.now,
-      staleAfterMs: 8000,
-      socketFactory: (url) => {
-        sourceBaselines[source] = Date.now();
-        return new BufferedRtdsSocket(url, {
-          onDiagnostic: (row) => console.error(JSON.stringify({ rtds_A_buffer: row }))
-        });
-      },
-      sink: (row) => console.log(JSON.stringify({ rtds_lifecycle: row })),
-      onOpen: ({ generation: gen }) => {
-        if (source === 'A') {
-          generation = gen;
-          baselineMs = sourceBaselines.A;
-          connectedAt = baselineMs;
-          lastActivityAt = 0;
-        }
-      },
-      onActivity: (envelope, context, raw) => {
-        if (!active) return;
-        const traceId = trace.begin(envelope.payload, envelope.topic, envelope.type, raw);
-        trace.stage(traceId, 'ENVELOPE_OK', {
-          rtds_source: source,
-          source_generation: context.generation,
-          buffer_receipt_id: context.buffer_receipt_id,
-          buffer_wait_ms: context.buffer_wait_ms
-        });
-        stats.received++;
-        lastActivityAt = Date.now();
-        lastMessageAt = Date.now();
-        try {
-          handle(
-            envelope.payload,
-            envelope.topic,
-            envelope.type,
-            raw,
-            traceId,
-            source,
-            sourceBaselines[source]
-          );
-        } catch {
-          trace.stage(traceId, 'HANDLER_ERROR', { reason: 'MESSAGE_HANDLER_EXCEPTION' });
-          stats.errors++;
-          stopFast('message_handler_error');
-        }
-      }
+  onAOpen = ({ generation: gen }, baseline) => {
+    generation = gen;
+    baselineMs = baseline;
+    connectedAt = baseline;
+    lastActivityAt = 0;
+  };
+  onAFrame = (envelope, context, raw, baseline) => {
+    if (!active) return;
+    if (!ingesting || !preparedAValidated) {
+      aStage.add([envelope, context, raw, baseline], watched);
+      return;
+    }
+    receiveA(envelope, context, raw, baseline);
+  };
+  function receiveA(envelope, context, raw, baseline) {
+    const traceId = trace.begin(envelope.payload, envelope.topic, envelope.type, raw);
+    trace.stage(traceId, 'ENVELOPE_OK', {
+      rtds_source: 'A',
+      source_generation: context.generation,
+      buffer_receipt_id: context.buffer_receipt_id,
+      buffer_wait_ms: context.buffer_wait_ms
     });
+    stats.received++;
+    lastActivityAt = Date.now();
+    lastMessageAt = Date.now();
+    try {
+      handle(envelope.payload, envelope.topic, envelope.type, raw, traceId, 'A', baseline);
+    } catch {
+      trace.stage(traceId, 'HANDLER_ERROR', { reason: 'MESSAGE_HANDLER_EXCEPTION' });
+      stats.errors++;
+      stopFast('message_handler_error');
+    }
   }
   const telegramCircuit = createTelegramCircuit();
   const redeem = createRedeem(db, {
@@ -568,13 +716,10 @@ if (process.argv[2] === 'test-owner1') {
     onFatal: () => stopFast('REDEEM_RATE_GUARD_PERSISTENCE_FAILED')
   });
   function enabledAt() {
-    try {
-      return fs.existsSync(STOP) ? 0 : fs.statSync(ENABLE).mtimeMs;
-    } catch {
-      return 0;
-    }
+    return handoff.held() && ingesting ? enabledMarker() : 0;
   }
   function stopFast(reason) {
+    if (!handoff.held()) return;
     try {
       fs.writeFileSync(STOP, `${new Date().toISOString()} ${reason}\n`, { flag: 'wx', mode: 0o600 });
     } catch (e) {
@@ -583,6 +728,7 @@ if (process.argv[2] === 'test-owner1') {
     console.error(`[fast] disabled reason=${reason}`);
   }
   function health(final = false) {
+    if (!handoff.held()) return;
     const x = extras.get();
     const latencies = latencyRows
       .all()
@@ -637,7 +783,16 @@ if (process.argv[2] === 'test-owner1') {
       trace: trace.snapshot()
     });
   }
-  function handle(payload, topic, type, rawFrame, traceId, source = 'A', sourceBaselineMs = baselineMs) {
+  function handle(
+    payload,
+    topic,
+    type,
+    rawFrame,
+    traceId,
+    source = 'A',
+    sourceBaselineMs = baselineMs,
+    replay = false
+  ) {
     const wallet = normalizeAddress(payload?.proxyWallet);
     if (!wallet || !watched.has(wallet)) {
       trace.stage(traceId, 'ATTRIBUTION_REJECT', {
@@ -663,7 +818,7 @@ if (process.argv[2] === 'test-owner1') {
       trace.stage(traceId, 'SUBSCRIPTION_REJECT', { reason: 'FAST_DIRECT_DISABLED' });
       return;
     }
-    const effectiveBoundary = reconnectBoundary(sourceBaselineMs, enabled);
+    const effectiveBoundary = replay ? enabled : reconnectBoundary(sourceBaselineMs, enabled);
     const trade = canonicalTrade(payload, wallet, effectiveBoundary);
     if (!trade) {
       const reason = parseReason(payload, wallet, effectiveBoundary, Date.now());
@@ -677,7 +832,7 @@ if (process.argv[2] === 'test-owner1') {
       stats.invalid++;
       return;
     }
-    if (inReconnectOverlap(payload.timestamp, sourceBaselineMs, enabled)) {
+    if (!replay && inReconnectOverlap(payload.timestamp, sourceBaselineMs, enabled)) {
       const distance_ms = recordOverlap(boundaryStats, payload.timestamp, sourceBaselineMs);
       trace.stage(traceId, 'RECONNECT_OVERLAP_ACCEPTED', {
         reason: 'RECONNECT_OVERLAP_ACCEPTED',
@@ -771,6 +926,7 @@ if (process.argv[2] === 'test-owner1') {
           );
         } catch {
           trace.stage(traceId, 'SEND_ONCE_ADMISSION_ERROR', { reason: 'ACTION_ADMISSION_ERROR' });
+          if (capturedBridgeAdmissions) throw Error('BRIDGE_ADMISSION_ERROR');
           continue;
         }
         if (admission.kind === 'BLOCKED') {
@@ -1027,7 +1183,15 @@ if (process.argv[2] === 'test-owner1') {
     return result;
   }
   async function sendDue() {
-    if (sending || !claimGuard.flush() || !active || !telegramCircuit.ready()) return;
+    if (
+      !allowClaims ||
+      !handoff.held() ||
+      sending ||
+      !claimGuard.flush() ||
+      !active ||
+      !telegramCircuit.ready()
+    )
+      return;
     sending = true;
     let row;
     try {
@@ -1151,17 +1315,6 @@ if (process.argv[2] === 'test-owner1') {
       sending = false;
     }
   }
-  process.env.SQLITE_PATH = DB_PATH;
-  const [{ AppRepository }, { createTelegramBot }, { DefaultPolymarketClient }, { loadConfig }] =
-    await Promise.all([
-      import('../snipe-v2-runtime/src/db/repository.js'),
-      import('../snipe-v2-runtime/src/bot.js'),
-      import('../snipe-v2-runtime/src/apis/polymarket.js'),
-      import('../snipe-v2-runtime/src/config.js')
-    ]);
-  const menuConfig = loadConfig();
-  if (menuConfig.expectedTelegramUsername !== expected || menuConfig.sqlitePath !== DB_PATH)
-    throw Error('menu_config_invalid');
   const menuRepo = new AppRepository(db);
   const profileClient = new DefaultPolymarketClient(menuConfig);
   const menuClient = {
@@ -1171,11 +1324,10 @@ if (process.argv[2] === 'test-owner1') {
     }
   };
   const bot = createTelegramBot(menuConfig, menuRepo, menuClient, undefined, refreshRecipients);
-  await bot.init();
-  if (bot.botInfo.username.toLowerCase() !== expected) throw Error('menu_bot_identity_mismatch');
-  const webhook = await bot.api.getWebhookInfo();
-  if (webhook.url) throw Error('webhook_conflict');
-  if (!fs.existsSync(BACKLOG_CLEARED)) {
+  bot.botInfo = botInfo;
+  const webhook = promotion ? null : await bot.api.getWebhookInfo();
+  if (webhook?.url) throw Error('webhook_conflict');
+  if (!promotion && !fs.existsSync(BACKLOG_CLEARED)) {
     await bot.api.deleteWebhook({ drop_pending_updates: true });
     fs.writeFileSync(
       BACKLOG_CLEARED,
@@ -1185,37 +1337,42 @@ if (process.argv[2] === 'test-owner1') {
     console.log(`[menu] backlog_discarded count=${webhook.pending_update_count || 0}`);
   }
   if (resilientMode) {
-    peerA = makeDirectPeer('A');
-    peerA.start();
-    if (bRequested && dualAllowed && !fs.existsSync(bDisabled))
+    if (!peerA) {
+      peerA = createFastA({ onOpen: onAOpen, onActivity: onAFrame });
+      peerA.start();
+    }
+    if (bRequested && dualAllowed && !fs.existsSync(bDisabled)) {
       try {
         const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'rtds-b-bridge.json'), 'utf8'));
         if (cfg.scope_fingerprint !== scopeFingerprint) throw Error('BRIDGE_SCOPE_MISMATCH');
-        const directory = path.join(ROOT, 'rtds-b-private');
-        bridge = startFastBridge({
-          directory,
-          keyPath: path.join(directory, 'bridge.key'),
-          runId: cfg.run_id,
-          scopeFingerprint,
-          owner: bridgeOwner,
-          getWallets: () => [...watched].sort(),
-          healthEnabled: true,
-          onState: (value) => {
-            bridgeState = value;
-            console.log('[rtdsB] channel=' + value);
-          }
-        });
-        bridge.ready.catch(() => {
-          bridgeState = 'B_CHANNEL_ERROR';
-        });
-      } catch {
+        const endpoint =
+          preparedBridge ??
+          createFastEndpoint({
+            root: ROOT,
+            slot,
+            cfg,
+            scopeFingerprint,
+            replayTtlMs,
+            getWallets: getBridgeWallets,
+            onState: onBridgeState
+          });
+        endpoint.setOwner(bridgeOwner);
+        bridge = endpoint.bridge;
+        if (slot !== null) await bridge.ready;
+        else
+          bridge.ready.catch(() => {
+            bridgeState = 'B_CHANNEL_ERROR';
+          });
+      } catch (error) {
+        if (slot !== null) throw error;
         bridgeState = 'B_CHANNEL_ERROR';
       }
+    }
     let scopeCheckedAt = 0;
     peerTick = setInterval(() => {
       peerA.tick();
       const at = Date.now();
-      if (at - scopeCheckedAt >= 1000) {
+      if (handoff.held() && at - scopeCheckedAt >= 1000) {
         scopeCheckedAt = at;
         try {
           refreshRecipients();
@@ -1223,7 +1380,7 @@ if (process.argv[2] === 'test-owner1') {
           stopFast('RTDS_CURRENT_SCOPE_CHECK_FAILED');
         }
       }
-      if (bridge && fs.existsSync(bDisabled)) {
+      if (handoff.held() && bridge && fs.existsSync(bDisabled)) {
         bridge.close();
         bridge = null;
         bridgeState = 'OFF';
@@ -1231,10 +1388,178 @@ if (process.argv[2] === 'test-owner1') {
       ingressControl.sample({ A: peerA.health(), B: bridge?.health(), BChannel: bridgeState });
     }, 250);
   } else connect();
-  const menuTask = bot.start({ onStart: () => console.log('[menu] polling_active') }).catch(() => {
-    console.error('[menu] polling_failed');
-    stopFast('menu_polling_failed');
-  });
+  let menuTask = null,
+    menuStop = null,
+    menuReady = false,
+    menuFailed = false,
+    menuStopping = false;
+  function startMenu() {
+    if (!handoff.held() || menuTask || menuStop) throw Error('FAST_HANDOFF_POLLING_BUSY');
+    menuFailed = false;
+    menuTask = bot
+      .start({
+        onStart: () => {
+          menuReady = true;
+          console.log('[menu] polling_active');
+        }
+      })
+      .catch(() => {
+        menuFailed = true;
+        if (!menuStopping && !promotion) stopFast('menu_polling_failed');
+      })
+      .finally(() => {
+        menuReady = false;
+        menuTask = null;
+      });
+  }
+  function stopMenu() {
+    if (!menuStop) {
+      menuStopping = true;
+      menuStop = Promise.allSettled([bot.stop(), menuTask])
+        .then(([stop]) => {
+          return stop.status === 'fulfilled';
+        })
+        .finally(() => {
+          menuStop = null;
+          menuStopping = false;
+        });
+    }
+    return menuStop;
+  }
+
+  function bridgeHealthy() {
+    const status = bridge?.status();
+    const evidence = status?.peer_health;
+    return (
+      status?.state === 'READY' &&
+      status.replay_supported &&
+      evidence?.state === 'FRESH' &&
+      evidence.phase === 'OPEN' &&
+      evidence.journal_ok &&
+      evidence.last_valid_activity_age_ms !== null &&
+      evidence.last_valid_activity_age_ms + evidence.sample_age_ms < 8000
+    );
+  }
+  function reportOwner(durable = false, expectedSignature = null) {
+    let signature = null;
+    try {
+      if (slot !== null) signature = handoffScope(db).signature;
+    } catch {
+      console.error('FAST_HANDOFF_OWNER_PREFLIGHT_FAILED');
+    }
+    if (expectedSignature && expectedSignature !== signature) throw Error('FAST_HANDOFF_SCOPE_CHANGED');
+    handoff.writeOwner(
+      'ACTIVE',
+      {
+        signature,
+        bridge_ok: !!signature && menuReady && bridgeHealthy()
+      },
+      durable
+    );
+  }
+  function canRelease(request) {
+    const candidate = handoff.readReady(request.to_slot);
+    return (
+      requestIsLive(request) &&
+      handoff.held() &&
+      !exiting &&
+      candidate?.generation === request.to &&
+      candidate.signature === request.signature &&
+      bridgeHealthy() &&
+      handoffScope(db).signature === request.signature
+    );
+  }
+  function flushed() {
+    return !sending && activeMetadataLookups === 0 && claimGuard.flush() && sendingRows.get().count === 0;
+  }
+  async function regainWriter(request) {
+    while (!exiting) {
+      const owner = handoff.readOwner();
+      if (
+        owner?.phase === 'ACTIVE' &&
+        owner.generation === request.to &&
+        handoff.route() === request.to_slot
+      ) {
+        console.log('FAST_HANDOFF_RETIRED');
+        onSignal();
+        return;
+      }
+      const result = handoff.take((current) => {
+        // The kernel lock being available proves an attempted successor is gone.
+        // A clean release with a healthy consumer still waiting is left alone.
+        if (current?.phase === 'STARTING' || current?.phase === 'ABORTED')
+          return current.slot === request.to_slot;
+        return (
+          current?.phase === 'RELEASED' &&
+          current.generation === handoff.generation &&
+          (!requestIsLive(request) || handoff.readReady(request.to_slot)?.generation !== request.to)
+        );
+      });
+      if (result) {
+        if (!result.clean) fenceInterrupted.run();
+        else if (sendingRows.get().count) throw Error('FAST_HANDOFF_DIRTY_CLEAN_RELEASE');
+        ingesting = true;
+        refreshRecipients();
+        handoff.publishRoute();
+        aStage.flush(receiveA);
+        startMenu();
+        allowClaims = true;
+        reportOwner(true);
+        console.log('FAST_HANDOFF_ROLLED_BACK');
+        return;
+      }
+      await delay(100);
+    }
+  }
+  let lastRequest = null;
+  let handoffTask = null;
+  async function transfer(request) {
+    handoff.writeOwner('DRAINING', { request });
+    allowClaims = false;
+    const stop = stopMenu();
+    let released = false;
+    try {
+      const deadline = Math.min(Date.now() + 12_000, request.deadline_ms - 10_000);
+      let stopped = false;
+      void stop.then((ok) => {
+        stopped = ok;
+      });
+      if (!(await waitUntil(() => stopped && flushed(), deadline)) || !canRelease(request))
+        throw Error('FAST_HANDOFF_DRAIN_UNCONFIRMED');
+      const socket = peerA?.session?.socket;
+      if (socket) {
+        let drained = false;
+        void socket.drain().then(
+          (ok) => {
+            drained = ok;
+          },
+          () => {}
+        );
+        if (!(await waitUntil(() => drained, deadline))) throw Error('FAST_HANDOFF_A_DRAIN_UNCONFIRMED');
+        console.log('FAST_HANDOFF_A_DRAINED', socket.snapshot().accepted);
+      }
+      if (!(await waitUntil(flushed, deadline)) || !canRelease(request))
+        throw Error('FAST_HANDOFF_FINAL_FLUSH_UNCONFIRMED');
+      ingesting = false;
+      handoff.release('RELEASED', { request });
+      released = true;
+      bridge?.closeChannel();
+      console.log('FAST_HANDOFF_RELEASED');
+    } finally {
+      if (!released && !exiting && handoff.held()) {
+        // On abort keep serving B. Resume polling only when the prior loop and
+        // grammY's final offset acknowledgement have both finished.
+        ingesting = true;
+        await stop;
+        if (!exiting && handoff.held()) {
+          startMenu();
+          allowClaims = true;
+        }
+      }
+    }
+    await regainWriter(request);
+  }
+
   const worker = setInterval(() => {
     void sendDue().catch((error) => {
       if (!isRetryableSqliteLock(error)) stopFast('send_worker_error');
@@ -1265,7 +1590,7 @@ if (process.argv[2] === 'test-owner1') {
     }
   }, 5000);
   const redeemPoller = setInterval(() => {
-    void redeem.poll().catch(() => console.error('[redeem] poll_failed'));
+    if (handoff.held()) void redeem.poll().catch(() => console.error('[redeem] poll_failed'));
   }, 10000);
   void redeem.poll().catch(() => console.error('[redeem] poll_failed'));
   let lastOtherWalletLog = 0;
@@ -1274,33 +1599,70 @@ if (process.argv[2] === 'test-owner1') {
     lastOtherWalletLog = stats.otherWallet;
     if (delta > 0) console.log(`[rtds] RTDS_OTHER_PARTY count=${delta}`);
   }, 60000);
-  health();
-  const shutdown = createFastShutdown([worker, watchdog, reporter, diagnostics, redeemPoller], async () => {
-    active = false;
-    await redeem.stop();
-    try {
-      bot.stop();
-    } catch {}
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    try {
-      ws?.close();
-    } catch {}
-    const deadline = Date.now() + 10000;
-    await Promise.race([menuTask, new Promise((resolve) => setTimeout(resolve, 3000))]);
-    while (sending && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
-    if (sending || !claimGuard.flush()) stopFast('shutdown_send_unresolved');
-    clearInterval(peerTick);
-    peerA?.stop('FAST_SHUTDOWN');
-    bridge?.close();
-    recovery.close();
-    trace.close();
-    health(true);
-    db.close();
-  });
-  let exiting = false;
+  const handoffPoller =
+    slot === null
+      ? null
+      : setInterval(() => {
+          if (exiting || handoffTask || promotion || !handoff.held()) return;
+          try {
+            reportOwner();
+            const requested = handoff.readRequest();
+            if (
+              requested?.from === handoff.generation &&
+              requested.deadline_ms !== lastRequest &&
+              canRelease(requested)
+            ) {
+              lastRequest = requested.deadline_ms;
+              handoffTask = transfer(requested)
+                .catch((error) => {
+                  console.error(
+                    /^[A-Z_]+$/.test(error.message) ? error.message : 'FAST_HANDOFF_TRANSFER_FAILED'
+                  );
+                  if (!handoff.held() && !exiting) onSignal();
+                })
+                .finally(() => {
+                  handoffTask = null;
+                });
+            }
+          } catch {
+            console.error('FAST_HANDOFF_CONTROL_FAILED');
+          }
+        }, 250);
+  let startupAborted = false;
+  const shutdown = createFastShutdown(
+    [worker, watchdog, reporter, diagnostics, redeemPoller, handoffPoller],
+    async () => {
+      active = false;
+      allowClaims = false;
+      if (handoff.held()) await redeem.stop();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      try {
+        ws?.close();
+      } catch {}
+      let stopped = false;
+      void stopMenu().then((ok) => {
+        stopped = ok;
+      });
+      const clean = await waitUntil(() => stopped && (!handoff.held() || flushed()), Date.now() + 10_000);
+      clearInterval(peerTick);
+      peerA?.stop('FAST_SHUTDOWN');
+      bridge?.close();
+      recovery.close();
+      trace.close();
+      health(true);
+      db.close();
+      if (handoff.held()) {
+        if (clean) handoff.release(startupAborted ? 'ABORTED' : 'STOPPED');
+        else console.error('FAST_SHUTDOWN_FLUSH_UNCONFIRMED');
+      }
+      handoff.close();
+      if (!clean) throw Error('FAST_SHUTDOWN_FLUSH_UNCONFIRMED');
+    }
+  );
   function onSignal() {
     if (exiting) return;
     exiting = true;
+    if (promotion) startupAborted = true;
     void shutdown().then(
       () => process.exit(0),
       () => {
@@ -1311,4 +1673,44 @@ if (process.argv[2] === 'test-owner1') {
   }
   process.on('SIGTERM', onSignal);
   process.on('SIGINT', onSignal);
+
+  if (slot !== null && !bridge) throw Error('FAST_HANDOFF_BRIDGE_REQUIRED');
+  if (promotion) {
+    try {
+      const check = () =>
+        requestIsLive(promotion) &&
+        readyA(peerA) &&
+        aStage.ok() &&
+        handoffScope(db).signature === promotion.signature;
+      if (!check()) throw Error('FAST_HANDOFF_PROMOTION_CHECK_FAILED');
+      preparedAValidated = true;
+      // Make warm A's qualified frames durable under the lock before opening
+      // the new route. A later activation failure leaves that queue for rollback.
+      aStage.flush(receiveA);
+      if (!enabledAt()) throw Error('FAST_HANDOFF_STAGED_A_ADMISSION_FAILED');
+      handoff.publishRoute();
+      startMenu();
+      const ready = await waitUntil(() => {
+        if (exiting || menuFailed || !requestIsLive(promotion) || !enabledAt() || !aStage.ok())
+          throw Error('FAST_HANDOFF_ACTIVATION_FAILED');
+        return menuReady && bridgeHealthy() && check();
+      }, promotion.deadline_ms);
+      if (!ready) throw Error('FAST_HANDOFF_ACTIVATION_TIMEOUT');
+      reportOwner(true, promotion.signature);
+      promotion = null;
+      allowClaims = true;
+      console.log('FAST_HANDOFF_COMMITTED');
+    } catch (error) {
+      startupAborted = true;
+      exiting = true;
+      await shutdown();
+      throw error;
+    }
+  } else {
+    if (slot !== null) handoff.publishRoute();
+    startMenu();
+    allowClaims = true;
+    reportOwner(true);
+  }
+  health();
 }

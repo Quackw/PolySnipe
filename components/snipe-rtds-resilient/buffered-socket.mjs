@@ -45,6 +45,7 @@ export class BufferedRtdsSocket {
     this.exited = false;
     this.closed = null;
     this.termination = null;
+    this.draining = false;
     this.fenced = false;
     this.failed = null;
     this.pending = new Map();
@@ -359,6 +360,24 @@ export class BufferedRtdsSocket {
     if (this.readyState !== 1 || typeof data !== 'string' || Buffer.byteLength(data) > 16384)
       throw Error('RTDS_SEND_NOT_OPEN');
     this.worker.postMessage({ kind: 'send', data });
+  }
+  async drain() {
+    if (!this.exited && !this.fenced && !this.draining) {
+      this.draining = true;
+      this.worker.postMessage({ kind: 'drain' });
+    }
+    await this.exit;
+    const result = this.snapshot();
+    return (
+      !result.fenced &&
+      !result.last_error &&
+      result.pending === 0 &&
+      result.accepted_accounted &&
+      result.discarded === 0 &&
+      result.unknown === 0 &&
+      result.worker?.pending === 0 &&
+      !result.worker?.failed
+    );
   }
   close() {
     if (this.exited || this.fenced) return;

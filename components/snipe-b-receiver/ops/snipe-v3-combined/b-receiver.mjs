@@ -2,6 +2,7 @@
 import { RtdsPeer } from '../snipe-rtds-resilient/connection.mjs';
 import { canonicalTrade, normalizeAddress } from '../snipe-fast-isolated/identity.mjs';
 import { eventEvidence, scopeEvidence, validationCode } from './b-diagnostics.mjs';
+import { replayIsFresh, validReplayTtl } from '../snipe-v3-readiness/b-replay.mjs';
 
 const CHANNEL_DEADLINE_MS = 10000;
 const RETRY_MIN_MS = 250;
@@ -19,7 +20,8 @@ export function createRemoteB({
   Peer = RtdsPeer,
   onState = () => {},
   onDiagnostic = () => {},
-  continuous = false
+  continuous = false,
+  replayTtlMs = 0
 }) {
   if (
     !Array.isArray(scope) ||
@@ -27,7 +29,9 @@ export function createRemoteB({
     typeof ssh?.start !== 'function' ||
     typeof socketFactory !== 'function' ||
     typeof mono !== 'function' ||
-    typeof Peer !== 'function'
+    typeof Peer !== 'function' ||
+    !validReplayTtl(replayTtlMs) ||
+    (replayTtlMs && !capture)
   )
     throw Error('REMOTE_B_CONFIGURATION_INVALID');
   let wallets = new Set(scope.map((pair) => pair.wallet));
@@ -51,6 +55,8 @@ export function createRemoteB({
     captureFailures = 0,
     captureError = null,
     channelReason = null;
+  let replaying = false;
+  const replayStats = { queued: 0, expired: 0, outside_scope: 0, attention: 0, interrupted: 0 };
   function diagnostic(kind, details = {}) {
     try {
       onDiagnostic({ kind, at_ms: wall(), mono_ms: mono(), source: 'B', ...details });
@@ -182,9 +188,10 @@ export function createRemoteB({
         ? 'RECEIVED_BEFORE_CHANNEL_READY'
         : 'FAST_CHANNEL_NOT_READY';
 
+    const live = { topic: envelope.topic, type: envelope.type, payload };
     let record;
     try {
-      record = capture?.save(envelope, evidence, sendLive, captureReason);
+      record = capture?.save(live, evidence, sendLive, captureReason);
     } catch (error) {
       storageFailure(evidence, error);
       return;
@@ -199,18 +206,33 @@ export function createRemoteB({
       return;
     }
 
+    forward(candidate, live, record, evidence);
+  }
+
+  function forward(candidate, frame, record, evidence, replay = false) {
     diagnostic('B_FORWARD_REQUESTED', evidence);
     function finish(result) {
+      if (replay) replaying = false;
       const acknowledged = ['QUEUED_OR_DEDUPLICATED', 'PROCESSED_WITH_ATTENTION'].includes(result?.status);
       const needsAttention = result?.attention === true || result?.status === 'PROCESSED_WITH_ATTENTION';
       const reason = safeReason(result?.reason, acknowledged ? null : 'BRIDGE_RESULT_UNCONFIRMED');
       if (needsAttention) attention++;
+      const terminal = ['EXPIRED_OFFLINE', 'OUTSIDE_SCOPE_ON_REPLAY', 'REPLAY_FRAME_REJECTED'].includes(
+        reason
+      )
+        ? reason
+        : null;
+      if (replay) {
+        if (!acknowledged) replayStats.interrupted++;
+        else if (terminal === 'EXPIRED_OFFLINE') replayStats.expired++;
+        else if (terminal === 'OUTSIDE_SCOPE_ON_REPLAY') replayStats.outside_scope++;
+        else if (needsAttention) replayStats.attention++;
+        else replayStats.queued++;
+      }
       if (capture && state === 'RUNNING') {
         const recordState = !acknowledged
           ? 'ACK_UNCERTAIN'
-          : needsAttention
-            ? 'OWNER_ATTENTION'
-            : 'QUEUE_ACK';
+          : ((replay ? terminal : null) ?? (needsAttention ? 'OWNER_ATTENTION' : 'QUEUE_ACK'));
         try {
           capture.resolve(record, recordState, reason ?? (needsAttention ? result.owner_status : null));
         } catch (error) {
@@ -229,11 +251,56 @@ export function createRemoteB({
       if (!acknowledged) loseChannel(candidate, reason);
     }
     try {
-      Promise.resolve(candidate.relay.enqueue(envelope)).then(finish, () =>
+      Promise.resolve(candidate.relay.enqueue(frame)).then(finish, () =>
         finish({ reason: 'RELAY_ENQUEUE_FAILURE' })
       );
     } catch {
       finish({ reason: 'RELAY_ENQUEUE_THROW' });
+    }
+  }
+
+  function replayNext() {
+    if (!replayTtlMs || replaying || channelState() !== 'READY') return;
+    const candidate = attempt;
+    const status = candidate.relay.status();
+    const ttl = Math.min(replayTtlMs, status.replay_ttl_ms ?? 0);
+    if (!ttl || status.pending) return;
+    let row;
+    try {
+      row = capture.nextReplay();
+      if (!row) return;
+      const envelope = JSON.parse(row.envelope_json);
+      const evidence = {
+        ...eventEvidence(envelope),
+        received_wall_ms: row.received_ms,
+        scope_version: scopeVersion
+      };
+      let reason;
+      if (!evidence.action_key || evidence.action_key !== row.action_key || !evidence.representation_key)
+        reason = 'REPLAY_FRAME_REJECTED';
+      else if (!replayIsFresh(envelope, row.received_ms, ttl, wall())) reason = 'EXPIRED_OFFLINE';
+      else if (!wallets.has(normalizeAddress(envelope.payload.proxyWallet)))
+        reason = 'OUTSIDE_SCOPE_ON_REPLAY';
+      if (reason) {
+        if (!capture.rejectReplay(row.id, reason)) return;
+        if (reason === 'EXPIRED_OFFLINE') replayStats.expired++;
+        else if (reason === 'OUTSIDE_SCOPE_ON_REPLAY') replayStats.outside_scope++;
+        else replayStats.attention++;
+        diagnostic('B_CAPTURE_RESULT', { ...evidence, state: reason, reason, delivery_authorized: false });
+        return;
+      }
+      if (!capture.claimReplay(row.id)) return;
+      replaying = true;
+      forward(
+        candidate,
+        { replay_v1: { received_at_ms: row.received_ms }, envelope },
+        row.id,
+        evidence,
+        true
+      );
+    } catch (error) {
+      storageFailure({}, error);
+      loseChannel(candidate, 'B_REPLAY_STORAGE_ERROR');
     }
   }
 
@@ -306,6 +373,7 @@ export function createRemoteB({
     }
     checkChannel();
     if (!attempt && mono() >= retryAt) connectChannel();
+    replayNext();
   }
 
   function captureStatus() {
@@ -333,6 +401,7 @@ export function createRemoteB({
       channel: channelState(),
       channel_reason: channelReason,
       capture: captureStatus(),
+      replay: { ttl_ms: replayTtlMs, inflight: replaying, ...replayStats },
       peer: peer?.health?.() ?? null
     })
   });

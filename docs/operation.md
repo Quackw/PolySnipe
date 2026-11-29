@@ -22,9 +22,28 @@ In continuous worker mode, `ABORT_NOT_CONFIRMED` leaves the peer in `WAIT_ABORT`
 
 A live setup needs a private FAST state directory and subscription database, a pinned bot identity, an authenticated B bridge, and an approved subscription scope. FAST requires `POLYSNIPE_FAST_ENABLE=1`, an absolute `POLYSNIPE_FAST_STATE_DIR` owned by its process user with mode `0700`, `TELEGRAM_BOT_TOKEN`, `EXPECTED_TELEGRAM_USERNAME` and the owner configuration. It verifies the bot identity before opening a market stream. The `ENABLE_CANARY` and `FAST_DISABLED` markers are operator-owned state. FAST REDEEM and recovery default to off.
 
-B requires `POLYSNIPE_B_ENABLE=1` and an absolute `POLYSNIPE_B_STATE_DIR` owned by its process user with mode `0700`. Its config, frozen scope, pinned hosts and key material are private files in that directory. The forced SSH command relays only to the fixed private FAST socket. Use a restricted account for the bridge.
+B requires `POLYSNIPE_B_ENABLE=1` and an absolute `POLYSNIPE_B_STATE_DIR` owned by its process user with mode `0700`. Its config, frozen scope, pinned hosts and key material are private files in that directory. The forced SSH command relays only to a predefined socket under the private FAST directory. Use a restricted account for the bridge.
 
-Treat `UNKNOWN` as unresolved delivery. The B store retains outage events for reconciliation. A full store reports incomplete capture, so check its health and free space during a trial.
+Treat `UNKNOWN` as unresolved delivery. Check B capture health and free disk space before enabling replay or testing a handoff.
+
+### B replay
+
+Set `POLYSNIPE_B_REPLAY_ENABLE=1` on both FAST and B to negotiate replay. The optional `POLYSNIPE_B_REPLAY_TTL_MS` defaults to `180000` and accepts positive integers up to `300000`. B uses the smaller of its limit and the limit in FAST's signed scope. Only records captured with replay enabled are eligible. A session without the replay capability still accepts live frames using the original protocol.
+
+A verified queue ACK resolves the spool row. An interrupted acknowledgement stays `ACK_UNCERTAIN` and can be reconciled through SEND-ONCE. Telegram `DELIVERY_UNKNOWN` and orphan reservations stay fenced and produce `OWNER_ATTENTION` in B. Rows outside the current scope or replay window receive `OUTSIDE_SCOPE_ON_REPLAY` or `EXPIRED_OFFLINE`. Capture metrics include these outcomes, incomplete captures and terminal rows pruned at the storage limit. Keep the capture database across B restarts.
+
+### Planned FAST handoff
+
+Both builds must support writer ownership. A running older FAST cannot transfer a lock it never acquired. Establish the first lock-aware FAST on a Linux copy with the old instance stopped. In that setup, use `POLYSNIPE_FAST_HANDOFF_SLOT=0` for the first owner, the updated fixed forced command, resilient A, B and negotiated replay. Keep REDEEM and recovery disabled. The state directory must be local and private, with mode `0700`. Keep the same `state.db` and its SQLite sidecars, and preserve `fast-writer.sqlite` and the slot locks across restarts. Never remove a lock file to get around a busy process.
+
+1. Back up the shared state and verify the backup. Run `pnpm run test:all` with Node.js 22.13+ and the pinned pnpm version. Use only synthetic Telegram responses and market frames on the isolated Linux copy. Make sure both builds use the same state directory, bot identity and pinned subscription configuration. Compare the clocks on FAST and B before testing replay.
+2. Start the old FAST on slot 0 and the separate B process. Wait for `fast-owner.json` to show `ACTIVE` with `bridge_ok=true`. Run the candidate from its own checkout using `POLYSNIPE_FAST_HANDOFF_SLOT=1 node components/holy-snipe-fast/fast.mjs --standby`. Wait for `READY_FOR_HANDOFF`.
+3. Start recorded B traffic before and throughout the switch. Leave one mock send in flight long enough to inspect its `SENDING` row. Verify that the standby has no Telegram polls or sends and that the row remains claimed by the old owner.
+4. From the same private state environment, run `node components/holy-snipe-fast/fast-handoff.mjs promote 1`. Verify the drain and release, signed scope and health from B on the new slot, `FAST_HANDOFF_COMMITTED` and retirement of the old process. The local B relay reconnects. Compare B's observed actions and the candidate's staged A frames with reservations and confirmed sends for each recipient. Expect one acknowledgement per delivered action and no new owner polls before the old poller has stopped.
+5. Repeat with an invalid standby configuration, and with the candidate stopped after acquisition but before commit. In the first case the active FAST keeps serving. In the second, verify `FAST_HANDOFF_ROLLED_BACK`, the old route selected again and B's captured frames reconciled into the same queue. After a completed handoff, rehearse rollback as a new handoff to the previous compatible build in the other slot. Keep the current database throughout. If an unresponsive process still holds the lock, the other process waits for it to exit. Do not force a second owner.
+6. Interrupt the relay for longer than two seconds while B receives events. Verify bounded replay after a fresh signed scope, terminal results for removed or expired events, and no reset or resend of `DELIVERY_UNKNOWN`. Exercise a disconnect during replay and confirm that the next signed session continues from the oldest unresolved row. Inspect gaps, capture failures and exhausted bounds before approving any rollout.
+
+Watch `fast-owner.json`, `fast-standby-0.json` / `fast-standby-1.json`, `health.json` and B's replay and capture counters. The handoff request expires after 35 seconds and the old owner allows up to 12 seconds for its drain. These are stop limits. They do not state how long an actual relay reconnect takes. `QUEUE_ACK` records a queue decision. `DELIVERED` still requires Telegram `ok=true` and a valid `message_id`.
 
 ## Systemd
 

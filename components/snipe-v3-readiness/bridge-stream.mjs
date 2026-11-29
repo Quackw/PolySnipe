@@ -1,8 +1,9 @@
 import { StringDecoder } from 'node:string_decoder';
 import { HEALTH_PERIOD_MS } from './bridge-health.mjs';
+import { readReplayFrame } from './b-replay.mjs';
 // Framed transport adapter for an already authenticated, encrypted duplex.
 // No sockets or external processes are created here. A transport failure is a
-// visible observation gap; pending events are never silently replayed.
+// visible observation gap; durable replay is a separate caller decision.
 const MAX_WIRE = 600000,
   AUTH_MS = 2000;
 function lines(stream, onLine, onFailure) {
@@ -142,6 +143,7 @@ export function serveBChannel({
     },
     status: () => ({
       state: finished ? 'CLOSED' : state,
+      replay_supported: receiver.replaySupported?.() === true,
       peer_health: { ...(receiver.peerHealth?.() ?? { state: 'UNKNOWN' }), evidence_errors: healthErrors }
     })
   };
@@ -165,6 +167,7 @@ export function createBRelay({
   )
     throw Error('BRIDGE_RELAY_CONFIG_INVALID');
   let allowed = new Set(wallets.map((x) => String(x).toLowerCase()));
+  let replayTtlMs = 0;
   let state = 'CHALLENGE',
     queue = [],
     inflight = null,
@@ -238,7 +241,8 @@ export function createBRelay({
         return;
       }
       if (state === 'READY' && frame?.kind === 'SCOPE_UPDATE') {
-        producer.receiveScope(frame, (values) => {
+        producer.receiveScope(frame, (values, ttlMs) => {
+          replayTtlMs = ttlMs;
           onScope(values);
           allowed = new Set(values);
         });
@@ -263,7 +267,10 @@ export function createBRelay({
   timer = setTimeout(() => stop('BRIDGE_AUTH_TIMEOUT'), AUTH_MS);
   timer.unref?.();
   function enqueue(envelope) {
-    const wallet = envelope?.payload?.proxyWallet;
+    const replay = readReplayFrame(envelope);
+    const wallet = (replay?.envelope ?? envelope)?.payload?.proxyWallet;
+    if (replay && !replayTtlMs)
+      return Promise.resolve({ status: 'REJECTED', reason: 'BRIDGE_REPLAY_DISABLED' });
     if (closed || state !== 'READY') {
       gaps++;
       return Promise.resolve({ status: 'OBSERVATION_GAP', reason: 'BRIDGE_NOT_READY' });
@@ -295,6 +302,7 @@ export function createBRelay({
       state,
       reason: closeReason,
       pending: queue.length + (inflight ? 1 : 0),
+      replay_ttl_ms: replayTtlMs,
       accepted,
       attention,
       gaps
