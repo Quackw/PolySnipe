@@ -5,6 +5,7 @@
 import { createHmac, createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createScopePublisher, createScopeSubscriber } from '../snipe-v3-combined/scope-sync.mjs';
 import { createHealthOwner, createHealthPeer } from './bridge-health.mjs';
+import { readReplayFrame, validReplayTtl } from './b-replay.mjs';
 const MAX_FRAME = 262144,
   CHALLENGE_MAX_MS = 2000;
 const sha = (s) => createHash('sha256').update(s).digest('hex');
@@ -18,12 +19,13 @@ function configured({ runId, scopeFingerprint, key }) {
     throw Error('BRIDGE_CONFIGURATION_INVALID');
   return { runId, scopeFingerprint, key: Buffer.from(key) };
 }
-const authParts = (c, challenge, health = false) => [
+const authParts = (c, challenge, health = false, replay = false) => [
   'B_BRIDGE_AUTH_V1',
   c.runId,
   c.scopeFingerprint,
   challenge,
-  ...(health ? ['HEALTH_V1'] : [])
+  ...(health ? ['HEALTH_V1'] : []),
+  ...(replay ? ['REPLAY_V1'] : [])
 ];
 const frameParts = (c, challenge, seq, id, payload) => [
   'B_BRIDGE_FRAME_V1',
@@ -34,7 +36,7 @@ const frameParts = (c, challenge, seq, id, payload) => [
   id,
   sha(payload)
 ];
-const ackParts = (c, nonce, sequence, id, status, blocked) => [
+const ackParts = (c, nonce, sequence, id, status, blocked, reason) => [
   'B_BRIDGE_ACK_V1',
   c.runId,
   c.scopeFingerprint,
@@ -42,16 +44,19 @@ const ackParts = (c, nonce, sequence, id, status, blocked) => [
   sequence,
   id,
   status,
-  blocked
+  blocked,
+  ...(reason ? ['REPLAY_RESULT_V1', reason] : [])
 ];
 export function createBBridgeReceiver({
   runId,
   scopeFingerprint,
   key,
   owner,
-  mono = () => performance.now()
+  mono = () => performance.now(),
+  replayTtlMs = 0
 }) {
   const c = configured({ runId, scopeFingerprint, key });
+  if (!validReplayTtl(replayTtlMs)) throw Error('B_REPLAY_TTL_INVALID');
   if (!owner || !['openSource', 'submit', 'disconnectSource'].every((k) => typeof owner[k] === 'function'))
     throw Error('BRIDGE_OWNER_REQUIRED');
   let offer = null,
@@ -60,11 +65,13 @@ export function createBBridgeReceiver({
     closed = false,
     scopePublisher = null,
     healthOwner = null,
-    healthSupported = false;
+    healthSupported = false,
+    replaySupported = false;
   function disconnect() {
     offer = null;
     previous = null;
     healthSupported = false;
+    replaySupported = false;
     scopePublisher?.close();
     scopePublisher = null;
     healthOwner?.close();
@@ -90,7 +97,8 @@ export function createBBridgeReceiver({
       run_id: c.runId,
       scope_fingerprint: c.scopeFingerprint,
       nonce,
-      health_protocol: 1
+      health_protocol: 1,
+      ...(replayTtlMs ? { replay_protocol: 1 } : {})
     };
   }
   function authenticate(frame) {
@@ -98,15 +106,18 @@ export function createBBridgeReceiver({
     if (closed || !offer || frame?.kind !== 'AUTH' || frame.nonce !== offer.nonce)
       return fail('BRIDGE_AUTH_INVALID');
     const age = mono() - offer.created;
+    const replay = frame.replay_protocol === 1;
     if (
       ![undefined, 1].includes(frame.health_protocol) ||
+      (frame.replay_protocol !== undefined && (!replay || !replayTtlMs)) ||
       !Number.isFinite(age) ||
       age < 0 ||
       age > CHALLENGE_MAX_MS ||
-      !verify(c.key, authParts(c, offer.nonce, frame.health_protocol === 1), frame.mac)
+      !verify(c.key, authParts(c, offer.nonce, frame.health_protocol === 1, replay), frame.mac)
     )
       return fail('BRIDGE_AUTH_INVALID');
     healthSupported = frame.health_protocol === 1;
+    replaySupported = replay;
     const nonce = offer.nonce;
     offer = null;
     try {
@@ -119,7 +130,12 @@ export function createBBridgeReceiver({
       return fail('BRIDGE_OWNER_CONNECT_FAILED');
     }
     previous = { nonce, sequence: 0, id: null, payloadHash: null };
-    scopePublisher = createScopePublisher({ runId: c.runId, nonce, key: c.key });
+    scopePublisher = createScopePublisher({
+      runId: c.runId,
+      nonce,
+      key: c.key,
+      replayTtlMs: replay ? replayTtlMs : 0
+    });
     healthOwner = createHealthOwner({ ...c, nonce }, mono);
     return { status: 'CONNECTED', delivery_authorized: false };
   }
@@ -149,6 +165,7 @@ export function createBBridgeReceiver({
     let envelope;
     try {
       envelope = JSON.parse(frame.payload_json);
+      if (readReplayFrame(envelope) && !replaySupported) return fail('BRIDGE_REPLAY_NOT_NEGOTIATED');
     } catch {
       return fail('BRIDGE_INVALID_JSON');
     }
@@ -185,6 +202,7 @@ export function createBBridgeReceiver({
       previous.payloadHash = digest;
       previous.blocked = blocked;
     }
+    const reason = replaySupported && replayResultReason(result.reason) ? result.reason : null;
     // An ACK covers only the queue decision, never Telegram delivery. Per-pair
     // UNKNOWN remains blocked by the common owner and is not replayed.
     return {
@@ -194,7 +212,11 @@ export function createBBridgeReceiver({
       status: result.status,
       blocked_pairs: blocked,
       delivery_authorized: false,
-      mac: mac(c.key, ackParts(c, previous.nonce, frame.sequence, frame.message_id, result.status, blocked))
+      ...(reason ? { reason } : {}),
+      mac: mac(
+        c.key,
+        ackParts(c, previous.nonce, frame.sequence, frame.message_id, result.status, blocked, reason)
+      )
     };
   }
   function close() {
@@ -218,6 +240,7 @@ export function createBBridgeReceiver({
     disconnect,
     close,
     healthSupported: () => healthSupported,
+    replaySupported: () => replaySupported,
     healthChallenge: () => {
       if (!healthOwner || !healthSupported) throw Error('BRIDGE_HEALTH_NOT_NEGOTIATED');
       return healthOwner.challenge();
@@ -232,7 +255,11 @@ export function createBBridgeReceiver({
         : { state: 'UNKNOWN', reason: session ? 'B_HEALTH_CAPABILITY_MISSING' : 'B_NOT_CONNECTED' }
   });
 }
-export function createBBridgeProducer({ runId, scopeFingerprint, key }) {
+function replayResultReason(reason) {
+  return ['EXPIRED_OFFLINE', 'OUTSIDE_SCOPE_ON_REPLAY', 'REPLAY_FRAME_REJECTED'].includes(reason);
+}
+
+export function createBBridgeProducer({ runId, scopeFingerprint, key, replay = false }) {
   const c = configured({ runId, scopeFingerprint, key });
   let nonce = null,
     sequence = 0,
@@ -240,7 +267,8 @@ export function createBBridgeProducer({ runId, scopeFingerprint, key }) {
     closed = false,
     pending = false,
     scopeSubscriber = null,
-    healthPeer = null;
+    healthPeer = null,
+    replayNegotiated = false;
   function auth(challenge) {
     if (
       closed ||
@@ -252,18 +280,21 @@ export function createBBridgeProducer({ runId, scopeFingerprint, key }) {
     )
       throw Error('BRIDGE_CHALLENGE_INVALID');
     const health = challenge.health_protocol === 1;
+    replayNegotiated = replay && challenge.replay_protocol === 1;
     nonce = challenge.nonce;
     if (health) healthPeer = createHealthPeer({ ...c, nonce });
     return {
       kind: 'AUTH',
       nonce,
       ...(health ? { health_protocol: 1 } : {}),
-      mac: mac(c.key, authParts(c, nonce, health))
+      ...(replayNegotiated ? { replay_protocol: 1 } : {}),
+      mac: mac(c.key, authParts(c, nonce, health, replayNegotiated))
     };
   }
   function frame(envelope) {
     if (closed || !nonce) throw Error('BRIDGE_NOT_AUTHENTICATED');
     if (pending) throw Error('BRIDGE_PENDING_ACK');
+    if (readReplayFrame(envelope) && !replayNegotiated) throw Error('BRIDGE_REPLAY_NOT_NEGOTIATED');
     let payload;
     try {
       payload = JSON.stringify(envelope);
@@ -294,7 +325,12 @@ export function createBBridgeProducer({ runId, scopeFingerprint, key }) {
       !['ACCEPTED', 'DUPLICATE', 'ALREADY_COMMITTED', 'REJECTED', 'BLOCKED'].includes(ack.status) ||
       typeof ack.blocked_pairs !== 'boolean' ||
       ack.delivery_authorized !== false ||
-      !verify(c.key, ackParts(c, nonce, ack.sequence, ack.message_id, ack.status, ack.blocked_pairs), ack.mac)
+      (ack.reason !== undefined && (!replayNegotiated || !replayResultReason(ack.reason))) ||
+      !verify(
+        c.key,
+        ackParts(c, nonce, ack.sequence, ack.message_id, ack.status, ack.blocked_pairs, ack.reason),
+        ack.mac
+      )
     )
       throw Error('BRIDGE_ACK_INVALID');
     // An ambiguous pair remains fenced in the owner, but must not block unrelated
@@ -304,7 +340,8 @@ export function createBBridgeProducer({ runId, scopeFingerprint, key }) {
     return {
       status: attention ? 'PROCESSED_WITH_ATTENTION' : 'QUEUED_OR_DEDUPLICATED',
       ready: true,
-      attention
+      attention,
+      ...(ack.reason ? { reason: ack.reason } : {})
     };
   }
   function retransmit() {
@@ -314,7 +351,15 @@ export function createBBridgeProducer({ runId, scopeFingerprint, key }) {
   function receiveScope(frame, apply) {
     if (closed || !nonce) throw Error('BRIDGE_NOT_AUTHENTICATED');
     if (!scopeSubscriber)
-      scopeSubscriber = createScopeSubscriber({ runId: c.runId, nonce, key: c.key, apply });
+      scopeSubscriber = createScopeSubscriber({
+        runId: c.runId,
+        nonce,
+        key: c.key,
+        apply: (wallets, ttlMs) => {
+          if (ttlMs && !replayNegotiated) throw Error('BRIDGE_REPLAY_NOT_NEGOTIATED');
+          apply(wallets, ttlMs);
+        }
+      });
     return scopeSubscriber.receive(frame);
   }
   function close() {

@@ -1,6 +1,7 @@
 // Authenticated, per-session wallet-set updates for the independent receiver.
 // This module is inert: callers own the transport and active subscription query.
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { validReplayTtl } from '../snipe-v3-readiness/b-replay.mjs';
 
 const validHex = (x) => typeof x === 'string' && /^[a-f0-9]{64}$/.test(x);
 function normalizeWallets(wallets) {
@@ -14,10 +15,10 @@ function normalizeWallets(wallets) {
   if (new Set(sorted).size !== sorted.length) throw Error('SCOPE_WALLETS_INVALID');
   return sorted;
 }
-function signature(key, runId, nonce, revision, wallets) {
-  return createHmac('sha256', key)
-    .update(JSON.stringify(['RTDS_B_SCOPE_V1', runId, nonce, revision, wallets]))
-    .digest('hex');
+function signature(key, runId, nonce, revision, wallets, replayTtlMs) {
+  const parts = ['RTDS_B_SCOPE_V1', runId, nonce, revision, wallets];
+  if (replayTtlMs) parts.push('REPLAY_V1', replayTtlMs);
+  return createHmac('sha256', key).update(JSON.stringify(parts)).digest('hex');
 }
 function checkConfig(runId, nonce, key) {
   if (
@@ -29,8 +30,9 @@ function checkConfig(runId, nonce, key) {
   )
     throw Error('SCOPE_SYNC_CONFIG_INVALID');
 }
-export function createScopePublisher({ runId, nonce, key }) {
+export function createScopePublisher({ runId, nonce, key, replayTtlMs = 0 }) {
   checkConfig(runId, nonce, key);
+  if (!validReplayTtl(replayTtlMs)) throw Error('SCOPE_SYNC_CONFIG_INVALID');
   const secret = Buffer.from(key);
   let revision = 0,
     closed = false;
@@ -43,7 +45,8 @@ export function createScopePublisher({ runId, nonce, key }) {
         kind: 'SCOPE_UPDATE',
         revision: next,
         wallets: normalized,
-        mac: signature(secret, runId, nonce, next, normalized)
+        ...(replayTtlMs ? { replay_ttl_ms: replayTtlMs } : {}),
+        mac: signature(secret, runId, nonce, next, normalized, replayTtlMs)
       };
     },
     close() {
@@ -70,12 +73,14 @@ export function createScopeSubscriber({ runId, nonce, key, apply }) {
         throw Error('SCOPE_UPDATE_INVALID');
       const wallets = normalizeWallets(frame.wallets);
       if (JSON.stringify(wallets) !== JSON.stringify(frame.wallets)) throw Error('SCOPE_UPDATE_INVALID');
-      const expected = signature(secret, runId, nonce, frame.revision, wallets);
+      const replayTtlMs = Object.hasOwn(frame, 'replay_ttl_ms') ? frame.replay_ttl_ms : 0;
+      if (!validReplayTtl(replayTtlMs)) throw Error('SCOPE_UPDATE_INVALID');
+      const expected = signature(secret, runId, nonce, frame.revision, wallets, replayTtlMs);
       if (!timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(frame.mac, 'hex')))
         throw Error('SCOPE_UPDATE_INVALID');
       // Advance only after the receiver accepted the new set. A failure closes
       // the channel at its caller and may never silently retain a stale scope.
-      apply(wallets);
+      apply(wallets, replayTtlMs);
       revision = frame.revision;
       return { revision, wallet_count: wallets.length };
     },

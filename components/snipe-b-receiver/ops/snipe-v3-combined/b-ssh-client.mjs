@@ -23,6 +23,7 @@ export function prepareBSSH({
   wallets,
   onScope = () => {},
   getHealth = null,
+  replay = false,
   spawn = spawnDefault
 }) {
   if (
@@ -93,7 +94,7 @@ export function prepareBSSH({
   function start({ onScope: applyScope = onScope } = {}) {
     if (closed) throw Error('SSH_CLOSED');
     if (active) throw Error('SSH_SESSION_STILL_ACTIVE');
-    const producer = createBBridgeProducer({ runId, scopeFingerprint, key: secret });
+    const producer = createBBridgeProducer({ runId, scopeFingerprint, key: secret, replay });
     let child,
       relay,
       exited = false,

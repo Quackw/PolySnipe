@@ -10,6 +10,7 @@ import { prepareBSSH } from './b-ssh-client.mjs';
 import { createRemoteB } from './b-receiver.mjs';
 import { createBJournal } from './b-diagnostics.mjs';
 import { openBCaptureStore } from './b-capture-store.mjs';
+import { readReplayTtl } from '../snipe-v3-readiness/b-replay.mjs';
 import { ManagedRtdsSocket } from '../snipe-rtds-resilient/managed-socket.mjs';
 const ROOT = process.env.POLYSNIPE_B_STATE_DIR ?? '';
 function bytes(name, max) {
@@ -55,6 +56,7 @@ export async function runServer62B() {
     scopeDoc.fingerprint !== fingerprint
   )
     throw Error('B_SCOPE_MISMATCH');
+  const replayTtlMs = readReplayTtl();
   const key = bytes('bridge.key', 32);
   if (key.length !== 32) throw Error('B_KEY_INVALID');
   const journal = createBJournal({ directory: path.join(ROOT, 'diagnostics'), runId: cfg.run_id });
@@ -82,7 +84,12 @@ export async function runServer62B() {
   };
   let source, ssh, capture;
   try {
-    capture = openBCaptureStore({ directory: ROOT, runId: cfg.run_id, scopeFingerprint: fingerprint });
+    capture = openBCaptureStore({
+      directory: ROOT,
+      runId: cfg.run_id,
+      scopeFingerprint: fingerprint,
+      replayEnabled: replayTtlMs > 0
+    });
     ssh = prepareBSSH({
       host: cfg.fast_host,
       user: cfg.ssh_user,
@@ -93,6 +100,7 @@ export async function runServer62B() {
       scopeFingerprint: fingerprint,
       key,
       wallets: [...new Set(scope.map((p) => p.wallet))],
+      replay: replayTtlMs > 0,
       getHealth: peerHealth
     });
   } catch (error) {
@@ -108,6 +116,7 @@ export async function runServer62B() {
     ssh,
     capture,
     continuous: true,
+    replayTtlMs,
     mono: () => performance.now(),
     socketFactory: (url) =>
       new ManagedRtdsSocket(url, {

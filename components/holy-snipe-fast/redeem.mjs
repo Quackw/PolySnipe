@@ -90,6 +90,25 @@ export function formatRedeem(row, label = {}) {
     : label.name || label.pseudonym || 'Tracked wallet';
   return `${escapeHtml(String(name).slice(0, 120))}\n\n${escapeHtml(row.title || 'Market unavailable')} | <b>REDEEM</b>, outcome: <b>${escapeHtml(row.outcome || 'Unavailable')}</b>, shares: <b>${row.size.toLocaleString('en-US', { useGrouping: false, maximumFractionDigits: 2 })}</b>, payout: <b>$${row.amount.toFixed(2)}</b>`;
 }
+export function validateRedeemConfig(config) {
+  if (
+    config?.version !== 1 ||
+    !Number.isSafeInteger(config.start_ms) ||
+    !Array.isArray(config.subscriptions) ||
+    !config.subscriptions.length
+  )
+    throw Error('redeem_config_invalid');
+  const scope = new Map();
+  for (const s of config.subscriptions) {
+    const wallet = normalizeAddress(s.wallet);
+    if (!wallet || !Number.isSafeInteger(s.recipient) || s.recipient <= 0)
+      throw Error('redeem_scope_invalid');
+    if (!scope.has(wallet)) scope.set(wallet, new Set());
+    scope.get(wallet).add(s.recipient);
+  }
+  return scope;
+}
+
 export function createRedeem(
   db,
   {
@@ -108,25 +127,11 @@ export function createRedeem(
     onFatal = () => {}
   }
 ) {
-  if (
-    config?.version !== 1 ||
-    !Number.isSafeInteger(config.start_ms) ||
-    !Array.isArray(config.subscriptions) ||
-    !config.subscriptions.length
-  )
-    throw Error('redeem_config_invalid');
+  const scope = validateRedeemConfig(config);
   if (!Number.isSafeInteger(stageTimeoutMs) || stageTimeoutMs < 10 || stageTimeoutMs > 3000)
     throw Error('redeem_timeout_invalid');
   const request = fetchImpl ?? createIsolatedFetch();
   if (typeof onFatal !== 'function') throw Error('redeem_pacer_invalid');
-  const scope = new Map();
-  for (const s of config.subscriptions) {
-    const wallet = normalizeAddress(s.wallet);
-    if (!wallet || !Number.isSafeInteger(s.recipient) || s.recipient <= 0)
-      throw Error('redeem_scope_invalid');
-    if (!scope.has(wallet)) scope.set(wallet, new Set());
-    scope.get(wallet).add(s.recipient);
-  }
   db.exec(`CREATE TABLE IF NOT EXISTS redeem_deliveries (
     event_key TEXT NOT NULL,chat_id INTEGER NOT NULL,wallet TEXT NOT NULL,
     source_timestamp INTEGER NOT NULL,message_html TEXT NOT NULL,state TEXT NOT NULL,

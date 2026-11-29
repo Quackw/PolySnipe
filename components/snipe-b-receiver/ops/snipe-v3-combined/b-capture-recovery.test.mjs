@@ -379,3 +379,116 @@ test('bounded capture reports unavailable storage and keeps prior rows and pendi
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('opt-in replay waits for signed scope, yields to live input and resumes FIFO after an uncertain ACK', async (t) => {
+  const directory = temp('b-replay-priority-');
+  const capture = openBCaptureStore({
+    directory,
+    runId,
+    scopeFingerprint: fingerprint,
+    replayEnabled: true,
+    minFreeBytes: 0
+  });
+  let tickMs = 0;
+  let candidate;
+  let callbacks;
+  const transmitted = [];
+  class Peer {
+    constructor(options) {
+      callbacks = options;
+    }
+    start() {
+      callbacks.onOpen();
+    }
+    tick() {}
+    stop() {}
+    health() {
+      return { phase: 'OPEN' };
+    }
+  }
+  const source = createRemoteB({
+    scope,
+    capture,
+    replayTtlMs: 180_000,
+    Peer,
+    mono: () => tickMs,
+    wall: () => BASE + tickMs,
+    socketFactory: () => assert.fail('external network'),
+    ssh: {
+      start({ onScope }) {
+        const pending = [];
+        let state = 'READY';
+        let replayTtlMs = 0;
+        candidate = {
+          pending,
+          confirmScope() {
+            onScope([scope[0].wallet]);
+            replayTtlMs = 180_000;
+          },
+          enqueue(value) {
+            transmitted.push(value);
+            return new Promise((resolve) => pending.push(resolve));
+          },
+          status: () => ({ state, pending: pending.length, replay_ttl_ms: replayTtlMs }),
+          close() {
+            state = 'CLOSED';
+            for (const resolve of pending.splice(0)) resolve({ status: 'OBSERVATION_GAP' });
+          }
+        };
+        return candidate;
+      }
+    }
+  });
+  t.after(() => {
+    source.stop();
+    capture.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const fire = (n) => callbacks.onActivity(envelope(n, BASE + tickMs), { received_mono_ms: tickMs });
+  const tick = (ms = 0) => {
+    tickMs += ms;
+    source.tick();
+  };
+  const ack = async () => {
+    candidate.pending.shift()({ status: 'QUEUED_OR_DEDUPLICATED' });
+    await Promise.resolve();
+  };
+  const ids = () =>
+    transmitted.map((row) => Number.parseInt((row.envelope ?? row).payload.transactionHash, 16));
+
+  await source.start();
+  fire(1);
+  fire(2);
+  fire(3);
+  tick();
+  assert.deepEqual(ids(), []);
+  assert.equal(capture.snapshot().counts.CAPTURED_ONLY, 3);
+
+  candidate.confirmScope();
+  tick(300);
+  assert.deepEqual(ids(), [1]);
+  fire(4);
+  assert.deepEqual(ids(), [1, 4], 'live input can enter while replay awaits an ACK');
+  await ack();
+  tick();
+  assert.deepEqual(ids(), [1, 4], 'no new replay until live queue is empty');
+  await ack();
+  tick();
+  assert.deepEqual(ids(), [1, 4, 2]);
+  candidate.close();
+  await Promise.resolve();
+  assert.equal(capture.snapshot().counts.ACK_UNCERTAIN, 1);
+  assert.equal(capture.snapshot().counts.CAPTURED_ONLY, 1);
+
+  tick(500);
+  assert.deepEqual(ids(), [1, 4, 2]);
+  candidate.confirmScope();
+  tick();
+  assert.deepEqual(ids(), [1, 4, 2, 2]);
+  await ack();
+  tick();
+  assert.deepEqual(ids(), [1, 4, 2, 2, 3]);
+  await ack();
+  assert.deepEqual(capture.snapshot().counts, {});
+  assert.equal(source.status().replay.queued, 3);
+});

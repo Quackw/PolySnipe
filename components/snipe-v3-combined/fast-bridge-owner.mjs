@@ -1,11 +1,20 @@
-// Adapter into the existing FAST writer/handler. It creates no queue, sender,
-// connection or historical replay. Results are queue decisions, never delivery.
+// Adapter into the existing FAST writer/handler. Results are queue decisions, never delivery.
 import { randomUUID } from 'node:crypto';
-export function createFastBridgeOwner({ scopeFingerprint, isReady, dispatch, now = Date.now }) {
+import { readReplayFrame, replayIsFresh, validReplayTtl } from '../snipe-v3-readiness/b-replay.mjs';
+
+export function createFastBridgeOwner({
+  scopeFingerprint,
+  isReady,
+  dispatch,
+  replayTtlMs = 0,
+  isWalletAllowed = () => false,
+  now = Date.now
+}) {
   if (
     !/^[a-f0-9]{64}$/.test(scopeFingerprint ?? '') ||
     typeof isReady !== 'function' ||
-    typeof dispatch !== 'function'
+    typeof dispatch !== 'function' ||
+    !validReplayTtl(replayTtlMs)
   )
     throw Error('FAST_BRIDGE_OWNER_CONFIGURATION_INVALID');
   let session = null,
@@ -36,7 +45,11 @@ export function createFastBridgeOwner({ scopeFingerprint, isReady, dispatch, now
       return { status: 'BLOCKED', reason: 'SOURCE_DISCONNECTED_OR_OBSOLETE' };
     if (isReady() !== true) return { status: 'BLOCKED', reason: 'FROZEN_SCOPE_CHANGED' };
     if (last && packet.sequence === last.sequence && packet.message_id === last.message_id)
-      return { status: 'ALREADY_COMMITTED', results: last.results };
+      return {
+        status: 'ALREADY_COMMITTED',
+        results: last.results,
+        ...(last.reason ? { reason: last.reason } : {})
+      };
     if (
       !Number.isSafeInteger(packet.sequence) ||
       packet.sequence !== (last?.sequence ?? 0) + 1 ||
@@ -45,7 +58,23 @@ export function createFastBridgeOwner({ scopeFingerprint, isReady, dispatch, now
       return { status: 'BLOCKED', reason: 'IDENTITY_CONFLICT' };
     let admissions;
     try {
-      admissions = dispatch(packet.envelope, session.opened_wall_ms);
+      const replay = readReplayFrame(packet.envelope);
+      if (replay) {
+        const reason = !replayTtlMs
+          ? 'REPLAY_FRAME_REJECTED'
+          : !replayIsFresh(replay.envelope, replay.receivedAt, replayTtlMs, now())
+            ? 'EXPIRED_OFFLINE'
+            : !isWalletAllowed(replay.envelope.payload?.proxyWallet)
+              ? 'OUTSIDE_SCOPE_ON_REPLAY'
+              : null;
+        if (reason) {
+          last = { sequence: packet.sequence, message_id: packet.message_id, results: [], reason };
+          return { status: 'REJECTED', reason, results: [] };
+        }
+      }
+      admissions = replay
+        ? dispatch(replay.envelope, session.opened_wall_ms, true)
+        : dispatch(packet.envelope, session.opened_wall_ms);
     } catch {
       return { status: 'BLOCKED', reason: 'PERSISTENCE_FAILURE' };
     }

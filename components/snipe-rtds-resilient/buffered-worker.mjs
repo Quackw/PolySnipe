@@ -84,6 +84,12 @@ if (!isMainThread) {
         buffer.acknowledge(frame);
         return;
       }
+      if (frame?.kind === 'drain') {
+        // Native close stops intake; its close handler drains all accepted frames.
+        closeSocket();
+        if (nativeEnd) buffer.end();
+        return;
+      }
       if (frame?.kind === 'close') {
         closing = true;
         buffer.cancel('SOURCE_GENERATION_FENCED');
