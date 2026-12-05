@@ -36,5 +36,8 @@ __pycache__/
 /runtime/
 frozen-scope.json
 rtds-b-bridge.json
+polygon-c-private/
+activation.json
+shadow-copy.json
 identity
 wallet-labels.json

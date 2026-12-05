@@ -22,7 +22,10 @@ net.Socket.prototype.connect = function (...args) {
   if (
     process.env.FAST_FIXTURE_AUDIT_DIR &&
     dir &&
-    ['0', '1'].some((slot) => pathname === path.join(dir, 'rtds-b-private', `rtds-b-ingress-${slot}.sock`))
+    (['0', '1'].some(
+      (slot) => pathname === path.join(dir, 'rtds-b-private', `rtds-b-ingress-${slot}.sock`)
+    ) ||
+      pathname === path.join(dir, 'polygon-c-private', 'polygon-c-ingress.sock'))
   )
     return localConnect.apply(this, args);
   return unexpectedNetwork();
@@ -90,7 +93,8 @@ https.request = (resource, options, onResponse) => {
         method === 'sendMessage'
           ? { message_id: ++messageId, chat: { id: Number(JSON.parse(body).chat_id) } }
           : telegram[method];
-      const data = Buffer.from(JSON.stringify({ ok: true, result }));
+      const confirmed = method !== 'sendMessage' || !hold('unknown-send');
+      const data = Buffer.from(JSON.stringify(confirmed ? { ok: true, result } : { ok: false }));
       const response = Readable.from([data]);
       response.statusCode = 200;
       response.headers = { 'content-type': 'application/json', 'content-length': String(data.length) };

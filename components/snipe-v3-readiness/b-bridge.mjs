@@ -14,13 +14,19 @@ const hex = (s) => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
 const mac = (key, parts) => createHmac('sha256', key).update(JSON.stringify(parts)).digest('hex');
 const verify = (key, parts, provided) =>
   hex(provided) && timingSafeEqual(Buffer.from(mac(key, parts), 'hex'), Buffer.from(provided, 'hex'));
-function configured({ runId, scopeFingerprint, key }) {
-  if (!validRun(runId) || !hex(scopeFingerprint) || !Buffer.isBuffer(key) || key.length !== 32)
+function configured({ runId, scopeFingerprint, key, source }) {
+  if (
+    !['B', 'C'].includes(source) ||
+    !validRun(runId) ||
+    !hex(scopeFingerprint) ||
+    !Buffer.isBuffer(key) ||
+    key.length !== 32
+  )
     throw Error('BRIDGE_CONFIGURATION_INVALID');
-  return { runId, scopeFingerprint, key: Buffer.from(key) };
+  return { runId, scopeFingerprint, source, key: Buffer.from(key) };
 }
 const authParts = (c, challenge, health = false, replay = false) => [
-  'B_BRIDGE_AUTH_V1',
+  c.source + '_BRIDGE_AUTH_V1',
   c.runId,
   c.scopeFingerprint,
   challenge,
@@ -28,7 +34,7 @@ const authParts = (c, challenge, health = false, replay = false) => [
   ...(replay ? ['REPLAY_V1'] : [])
 ];
 const frameParts = (c, challenge, seq, id, payload) => [
-  'B_BRIDGE_FRAME_V1',
+  c.source + '_BRIDGE_FRAME_V1',
   c.runId,
   c.scopeFingerprint,
   challenge,
@@ -37,7 +43,7 @@ const frameParts = (c, challenge, seq, id, payload) => [
   sha(payload)
 ];
 const ackParts = (c, nonce, sequence, id, status, blocked, reason) => [
-  'B_BRIDGE_ACK_V1',
+  c.source + '_BRIDGE_ACK_V1',
   c.runId,
   c.scopeFingerprint,
   nonce,
@@ -53,10 +59,12 @@ export function createBBridgeReceiver({
   key,
   owner,
   mono = () => performance.now(),
-  replayTtlMs = 0
+  replayTtlMs = 0,
+  source = 'B'
 }) {
-  const c = configured({ runId, scopeFingerprint, key });
-  if (!validReplayTtl(replayTtlMs)) throw Error('B_REPLAY_TTL_INVALID');
+  const c = configured({ runId, scopeFingerprint, key, source });
+  if (!validReplayTtl(replayTtlMs) || (source === 'C' && replayTtlMs !== 0))
+    throw Error('B_REPLAY_TTL_INVALID');
   if (!owner || !['openSource', 'submit', 'disconnectSource'].every((k) => typeof owner[k] === 'function'))
     throw Error('BRIDGE_OWNER_REQUIRED');
   let offer = null,
@@ -121,7 +129,7 @@ export function createBBridgeReceiver({
     const nonce = offer.nonce;
     offer = null;
     try {
-      session = owner.openSource('B');
+      session = owner.openSource(c.source);
       if (session.status !== 'CONNECTED' || session.scope_fingerprint !== c.scopeFingerprint) {
         disconnect();
         return { status: 'BLOCKED', reason: 'BRIDGE_SCOPE_MISMATCH', delivery_authorized: false };
@@ -259,8 +267,9 @@ function replayResultReason(reason) {
   return ['EXPIRED_OFFLINE', 'OUTSIDE_SCOPE_ON_REPLAY', 'REPLAY_FRAME_REJECTED'].includes(reason);
 }
 
-export function createBBridgeProducer({ runId, scopeFingerprint, key, replay = false }) {
-  const c = configured({ runId, scopeFingerprint, key });
+export function createBBridgeProducer({ runId, scopeFingerprint, key, replay = false, source = 'B' }) {
+  const c = configured({ runId, scopeFingerprint, key, source });
+  if (source === 'C' && replay) throw Error('BRIDGE_REPLAY_UNAVAILABLE');
   let nonce = null,
     sequence = 0,
     last = null,

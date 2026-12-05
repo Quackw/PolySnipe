@@ -2,7 +2,7 @@
 
 [![PolySnipe CI](https://github.com/Quackw/PolySnipe/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Quackw/PolySnipe/actions/workflows/ci.yml)
 
-PolySnipe monitors Polymarket wallets and sends activity alerts to Telegram. V1 polls the Polymarket Data API. V3 FAST processes trades from Polymarket's real-time data stream (RTDS) and can use a second receiver.
+PolySnipe monitors Polymarket wallets and sends activity alerts to Telegram. V1 polls the Polymarket Data API. V3 FAST processes trades from Polymarket's real-time data stream (RTDS) and can use a second receiver. The optional Polygon input C supplies fills from Polymarket Protocol V2.
 
 ## Components
 
@@ -11,6 +11,7 @@ PolySnipe monitors Polymarket wallets and sends activity alerts to Telegram. V1 
 | [V1 polling bot](src/) | Manages chat subscriptions and queues alerts in SQLite as it advances each wallet's checkpoint. |
 | [V3 FAST](components/holy-snipe-fast/) | Processes RTDS trades and sends alerts through a shared queue with per-recipient deduplication. |
 | [B receiver](components/snipe-b-receiver/) | Adds a second RTDS input and captures eligible events during a FAST bridge outage for reconciliation. |
+| [Polygon C receiver](components/snipe-polygon-c/) | Reads Protocol V2 ExchangeV3 fills from Polygon and passes eligible new trades to the same FAST writer. |
 | [V2 menu runtime](components/snipe-v2-runtime/) | Compatibility code that provides the Telegram menu and subscription handling used by FAST. |
 | [RTDS receivers and gates](components/snipe-rtds-resilient/) | FAST runtime support for buffered input, reconnects and fresh delivery checks. |
 | [FAST bridge](components/snipe-v3-combined/) | FAST runtime support for the authenticated B channel and shared queue. |
@@ -34,7 +35,7 @@ pnpm run test:all
 2. Run `pnpm run build` and `pnpm start`.
 3. Open the bot in Telegram and use **Subscribe** to add a wallet. Alerts start after the subscription's initial checkpoint.
 
-See the [operating guide](docs/operation.md) for configuration and the requirements for running FAST and B.
+See the [operating guide](docs/operation.md) for configuration, FAST, B and the Polygon C pilot.
 
 ## Run under systemd
 

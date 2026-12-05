@@ -6,26 +6,30 @@ export function createFastBridgeOwner({
   scopeFingerprint,
   isReady,
   dispatch,
+  source = 'B',
   replayTtlMs = 0,
   isWalletAllowed = () => false,
   now = Date.now
 }) {
   if (
+    !['B', 'C'].includes(source) ||
     !/^[a-f0-9]{64}$/.test(scopeFingerprint ?? '') ||
     typeof isReady !== 'function' ||
     typeof dispatch !== 'function' ||
-    !validReplayTtl(replayTtlMs)
+    !validReplayTtl(replayTtlMs) ||
+    (source === 'C' && replayTtlMs !== 0)
   )
     throw Error('FAST_BRIDGE_OWNER_CONFIGURATION_INVALID');
   let session = null,
     last = null,
     generation = 0;
-  function openSource(source) {
-    if (source !== 'B' || session || isReady() !== true) throw Error('FAST_BRIDGE_OWNER_NOT_READY');
+  function openSource(requestedSource) {
+    if (requestedSource !== source || session || isReady() !== true)
+      throw Error('FAST_BRIDGE_OWNER_NOT_READY');
     const at = now();
     if (!Number.isSafeInteger(at) || at <= 0) throw Error('FAST_BRIDGE_CLOCK_INVALID');
     session = {
-      source: 'B',
+      source,
       session_id: randomUUID(),
       generation: ++generation,
       scope_fingerprint: scopeFingerprint,

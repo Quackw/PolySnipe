@@ -9,6 +9,10 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { ensureSchema } from '../snipe-v2-runtime/src/db/schema.js';
 import { canonicalTrade, userActionKey } from './identity.mjs';
+import { validateActivation } from '../snipe-polygon-c/config.mjs';
+import { connectPolygonBridge } from '../snipe-polygon-c/bridge.mjs';
+import { receiptActions } from '../snipe-polygon-c/fills.mjs';
+import { fill, hash, header } from '../snipe-polygon-c/test-fixture.mjs';
 
 const fixture = fileURLToPath(new URL('./startup-network-fixture.mjs', import.meta.url));
 const fast = fileURLToPath(new URL('./fast.mjs', import.meta.url));
@@ -38,7 +42,7 @@ function action({ payload }) {
   return userActionKey(canonicalTrade(payload, payload.proxyWallet, 0));
 }
 
-function setup(t, ttl = 180_000) {
+function setup(t, ttl = 180_000, recipientIds = [101]) {
   // Keep Unix socket paths beneath macOS and Linux sockaddr_un limits.
   const temporary = fs.mkdtempSync('/tmp/ps-ho-');
   const root = path.join(temporary, 'f');
@@ -66,18 +70,25 @@ function setup(t, ttl = 180_000) {
   const since = Math.floor(startMs / 1000);
   dbRun((db) => {
     ensureSchema(db);
-    const { lastInsertRowid: user } = db
-      .prepare(
-        "INSERT INTO subscribers(telegram_user_id, telegram_chat_id, chat_type) VALUES(101,101,'private')"
-      )
-      .run();
     for (const wallet of wallets) {
       db.prepare('INSERT INTO tracked_accounts(proxy_address) VALUES(?)').run(wallet);
-      db.prepare(`INSERT INTO subscriptions(subscriber_id, telegram_chat_id, proxy_address, created_by_user_id, notify_from_ts)
-        VALUES(?,101,?,101,?)`).run(user, wallet, since);
+    }
+    for (const recipient of recipientIds) {
+      const { lastInsertRowid: user } = db
+        .prepare(
+          "INSERT INTO subscribers(telegram_user_id, telegram_chat_id, chat_type) VALUES(?,?,'private')"
+        )
+        .run(recipient, recipient);
+      for (const wallet of wallets)
+        db.prepare(`
+        INSERT INTO subscriptions(subscriber_id, telegram_chat_id, proxy_address, created_by_user_id, notify_from_ts)
+        VALUES(?,?,?,?,?)
+      `).run(user, recipient, wallet, recipient, since);
     }
   }, false);
-  const scope = wallets.map((wallet) => ({ wallet, recipient: 101, notify_from_ts: since }));
+  const scope = wallets.flatMap((wallet) =>
+    recipientIds.map((recipient) => ({ wallet, recipient, notify_from_ts: since }))
+  );
   const fingerprint = digest(JSON.stringify(scope));
   const scopeJson = JSON.stringify({ scope, fingerprint });
   const mark = (name) => path.join(auditDir, name);
@@ -126,7 +137,7 @@ function setup(t, ttl = 180_000) {
       POLYSNIPE_B_REPLAY_TTL_MS: String(ttl),
       TELEGRAM_BOT_TOKEN: 'fixture',
       EXPECTED_TELEGRAM_USERNAME: 'fixture_bot',
-      OWNER_TELEGRAM_USER_IDS: '101',
+      OWNER_TELEGRAM_USER_IDS: recipientIds.join(','),
       FAST_RTDS_RESILIENT: '1',
       FAST_RTDS_B_ENABLED: '1',
       FAST_DUAL_SCOPE_SHA256: digest(scopeJson),
@@ -196,6 +207,8 @@ function setup(t, ttl = 180_000) {
   });
 
   return {
+    root,
+    dbRun,
     start,
     startB,
     request,
@@ -231,6 +244,144 @@ function onlyOnePoller(audit) {
     }
   }
 }
+
+test(
+  'full FAST accepts C and independent A/B through one queue for each recipient',
+  { timeout: 25000 },
+  async (t) => {
+    const h = setup(t, 180000, [101, 102]);
+    const cDir = path.join(h.root, 'polygon-c-private');
+    fs.mkdirSync(cDir, { mode: 0o700 });
+    fs.writeFileSync(path.join(cDir, 'bridge.key'), Buffer.alloc(32, 2), { mode: 0o600 });
+    const config = validateActivation({
+      version: 1,
+      mode: 'live',
+      run_id: 'polygon-c-abc-fixture',
+      activation_block: 100,
+      activation_hash: hash(100),
+      wallets,
+      confirmations: 2,
+      window: 4,
+      lag_blocks: 32
+    });
+    fs.writeFileSync(path.join(cDir, 'activation.json'), JSON.stringify(config.record), { mode: 0o600 });
+    const fast = h.start('0', false, { FAST_POLYGON_C_ENABLED: '1', FAST_POLYGON_C_STATE_DIR: cDir });
+    h.startB();
+    await h.until(
+      () => h.owner()?.bridge_ok && fs.existsSync(path.join(cDir, 'polygon-c-ingress.sock')),
+      'A, B and C sockets are ready'
+    );
+    const c = connectPolygonBridge({ root: h.root, config });
+    t.after(() => c.close());
+    h.dbRun((db) => {
+      const cache = db.prepare('INSERT INTO market_metadata_cache VALUES (?,?,?)');
+      const metadata = JSON.stringify({
+        title: 'Cached Polygon title',
+        slug: 'polygon-fixture',
+        outcome: 'Yes'
+      });
+      for (const asset of ['76', '78']) cache.run('asset:' + asset, metadata, Date.now());
+    }, false);
+
+    function sourceFrames(
+      n,
+      owner = wallets[0],
+      timestamp = Math.floor(Date.now() / 1000),
+      number = 101,
+      asset = '76'
+    ) {
+      const rtds = packet(n, owner);
+      rtds.payload.asset = asset;
+      rtds.payload.timestamp = timestamp;
+      const block = { ...header(number), timestamp };
+      const { receipt, log } = fill({
+        block,
+        n,
+        wallet: owner,
+        asset,
+        side: rtds.payload.side,
+        role: 'TAKER_AGGREGATE'
+      });
+      const [poly] = receiptActions({
+        receipt,
+        hash: hash(n),
+        header: block,
+        logHints: [log],
+        wallets: new Set(wallets)
+      });
+      assert.equal(poly.key, action(rtds));
+      return { rtds, polygon: poly.envelope, key: poly.key };
+    }
+
+    async function send(source, item) {
+      if (source === 'A') h.emitA('0', item.rtds);
+      if (source === 'B') h.emitB(item.rtds);
+      if (source === 'C') await c.submit(item.polygon);
+    }
+
+    const isState = (key, state) =>
+      h.queue().filter((row) => row.action_key === key && row.state === state).length === 2;
+    const permutations = ['ABC', 'ACB', 'BAC', 'BCA', 'CAB', 'CBA'];
+    for (const [i, order] of permutations.entries()) {
+      const item = sourceFrames(710 + i);
+      await send(order[0], item);
+      await h.until(() => isState(item.key, 'DELIVERED'), 'first input delivered to two recipients');
+      await send(order[1], item);
+      await send(order[2], item);
+    }
+    const caught = sourceFrames(720, wallets[0], Math.floor(Date.now() / 1000) - 6, 101, '78');
+    assert.equal(await c.submit(caught.polygon), 'ACCEPTED');
+    await h.until(() => isState(caught.key, 'DELIVERED'), 'C ignores the RTDS reconnect edge');
+    const cachedCards = h
+      .audit()
+      .filter((row) => row.kind === 'SEND_START' && row.text.includes('Cached Polygon title'));
+    assert.equal(cachedCards.length, 2);
+
+    const beforeActivation = sourceFrames(721, wallets[0], undefined, 100);
+    assert.equal(await c.submit(beforeActivation.polygon), 'REJECTED');
+    const early = sourceFrames(722, wallets[1]);
+    h.dbRun(
+      (db) =>
+        db
+          .prepare('UPDATE subscriptions SET notify_from_ts=? WHERE proxy_address=?')
+          .run(early.rtds.payload.timestamp + 60, wallets[1]),
+      false
+    );
+    assert.ok(['REJECTED', 'BLOCKED'].includes(await c.submit(early.polygon)));
+
+    h.removeWallet(wallets[1]);
+    const removed = sourceFrames(723, wallets[1]);
+    assert.ok(['REJECTED', 'BLOCKED'].includes(await c.submit(removed.polygon)));
+    h.hold('unknown-send');
+    const unknown = sourceFrames(724);
+    h.emitA('0', unknown.rtds);
+    await h.until(
+      () => isState(unknown.key, 'DELIVERY_UNKNOWN'),
+      'Telegram ACK unconfirmed for both recipients'
+    );
+    h.allow('unknown-send');
+    assert.equal(await c.submit(unknown.polygon), 'DUPLICATE');
+    h.emitB(unknown.rtds);
+    await delay(350);
+
+    assert.ok(h.owner()?.bridge_ok, fast.output);
+    assert.equal(h.queue().length, 16);
+    assert.equal(h.audit().filter((row) => row.kind === 'SEND_START').length, 16);
+    assert.ok(isState(unknown.key, 'DELIVERY_UNKNOWN'));
+    fs.writeFileSync(path.join(h.root, 'POLYGON_C_DISABLED'), '', { mode: 0o600 });
+    await h.until(
+      () => !fs.existsSync(path.join(cDir, 'polygon-c-ingress.sock')),
+      'C marker closes its socket'
+    );
+    await assert.rejects(c.submit(sourceFrames(725).polygon), /C_BRIDGE_UNAVAILABLE|C_QUEUE_ACK_UNCERTAIN/);
+    const afterDisable = sourceFrames(726);
+    h.emitB(afterDisable.rtds);
+    await h.until(() => isState(afterDisable.key, 'DELIVERED'), 'B delivery works with C disabled');
+    assert.equal(h.audit().filter((row) => row.kind === 'SEND_START').length, 18);
+    assert.ok(!fast.output.includes('UNEXPECTED_NETWORK_IN_FAST_STARTUP_FIXTURE'));
+    onlyOnePoller(h.audit());
+  }
+);
 
 test(
   'full FAST handoff with an independent B process drains SENDING and delivers every captured action once',
