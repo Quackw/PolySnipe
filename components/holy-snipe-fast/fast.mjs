@@ -39,6 +39,8 @@ import {
 import { createFastA, createFastEndpoint, stageA, readyA, waitUntil } from './warm-fast-inputs.mjs';
 import { checkPrivateFile } from '../snipe-v3-combined/private-files.mjs';
 import { reconnectBoundary, inReconnectOverlap, recordOverlap } from './reconnect-boundary.mjs';
+import { startPolygonBridge } from '../snipe-polygon-c/bridge.mjs';
+import { readActivationFile } from '../snipe-polygon-c/config.mjs';
 
 if (process.env.POLYSNIPE_FAST_ENABLE !== '1') throw Error('FAST_OPERATOR_ENABLE_REQUIRED');
 const ROOT = process.env.POLYSNIPE_FAST_STATE_DIR ?? '';
@@ -64,6 +66,8 @@ const replayTtlMs = readReplayTtl();
 const resilientMode = process.env.FAST_RTDS_RESILIENT === '1';
 const bRequested = resilientMode && process.env.FAST_RTDS_B_ENABLED === '1';
 const bDisabled = path.join(ROOT, 'RTDS_B_DISABLED');
+const cRequested = resilientMode && process.env.FAST_POLYGON_C_ENABLED === '1';
+const cDisabled = path.join(ROOT, 'POLYGON_C_DISABLED');
 const RTDS = 'wss://ws-live-data.polymarket.com/';
 const token = process.env.TELEGRAM_BOT_TOKEN;
 const expected = (process.env.EXPECTED_TELEGRAM_USERNAME ?? '').trim().replace(/^@/, '').toLowerCase();
@@ -562,6 +566,11 @@ if (process.argv[2] === 'test-owner1') {
   let capturedBridgeAdmissions = null,
     bridge = null,
     bridgeState = 'OFF';
+  let polygonBridge = null;
+  let polygonConfig = null;
+  let polygonState = 'OFF';
+  let polygonRetryAt = 0;
+  const polygonWallets = () => getBridgeWallets().filter((wallet) => polygonConfig?.wallets.includes(wallet));
   getBridgeWallets = () => [...watched].sort();
   onBridgeState = (value) => {
     bridgeState = value;
@@ -593,6 +602,7 @@ if (process.argv[2] === 'test-owner1') {
           canonical = JSON.stringify(wallets);
         if (canonical !== lastPublishedWallets) {
           bridge?.syncScope(wallets);
+          polygonBridge?.syncScope(polygonWallets());
           lastPublishedWallets = canonical;
         }
       } catch {
@@ -664,6 +674,69 @@ if (process.argv[2] === 'test-owner1') {
       }
     }
   });
+  function polygonReady() {
+    if (!active || !allowClaims || exiting || !enabledAt() || !currentScopeSafe()) return false;
+    try {
+      fs.lstatSync(cDisabled);
+      return false;
+    } catch (error) {
+      return error.code === 'ENOENT';
+    }
+  }
+  function closePolygonBridge() {
+    try {
+      polygonBridge?.close();
+    } catch {
+      console.warn('[polygonC] C_CHANNEL_CLOSE_ERROR');
+    }
+    polygonBridge = null;
+    polygonState = 'OFF';
+  }
+  function maintainPolygonBridge() {
+    if (!cRequested) return;
+    try {
+      if (!polygonReady()) {
+        if (polygonBridge) closePolygonBridge();
+        return;
+      }
+      if (polygonBridge || Date.now() < polygonRetryAt) return;
+      polygonConfig = readActivationFile(process.env.FAST_POLYGON_C_STATE_DIR ?? '');
+      const endpoint = startPolygonBridge({
+        root: ROOT,
+        config: polygonConfig,
+        isReady: polygonReady,
+        activeWallets: polygonWallets,
+        onState: (state) => {
+          polygonState = state;
+        },
+        dispatch(envelope) {
+          const raw = JSON.stringify(envelope);
+          const { payload, topic, type } = envelope;
+          const id = trace.begin(payload, topic, type, raw);
+          trace.stage(id, 'ENVELOPE_OK', { rtds_source: 'C', block_number: envelope.block_number });
+          capturedBridgeAdmissions = [];
+          try {
+            handle(payload, topic, type, raw, id, 'C');
+            return capturedBridgeAdmissions;
+          } finally {
+            capturedBridgeAdmissions = null;
+          }
+        }
+      });
+      polygonBridge = endpoint;
+      endpoint.ready.catch(() => {
+        if (polygonBridge !== endpoint) return;
+        closePolygonBridge();
+        polygonRetryAt = Date.now() + 5000;
+        polygonState = 'C_CHANNEL_ERROR';
+        console.warn('[polygonC] C_CHANNEL_ERROR');
+      });
+    } catch {
+      polygonRetryAt = Date.now() + 5000;
+      polygonState = 'C_CHANNEL_ERROR';
+      console.warn('[polygonC] C_CHANNEL_ERROR');
+    }
+  }
   onAOpen = ({ generation: gen }, baseline) => {
     generation = gen;
     baselineMs = baseline;
@@ -780,6 +853,7 @@ if (process.argv[2] === 'test-owner1') {
       recovery_canary: recovery.stats(),
       send_once_canary: sendOnce.snapshot(),
       reconnect_boundary: boundaryStats,
+      ...(cRequested ? { polygon_c: { channel: polygonState } } : {}),
       trace: trace.snapshot()
     });
   }
@@ -818,7 +892,8 @@ if (process.argv[2] === 'test-owner1') {
       trace.stage(traceId, 'SUBSCRIPTION_REJECT', { reason: 'FAST_DIRECT_DISABLED' });
       return;
     }
-    const effectiveBoundary = replay ? enabled : reconnectBoundary(sourceBaselineMs, enabled);
+    const bypassRtdsReconnect = replay || source === 'C';
+    const effectiveBoundary = bypassRtdsReconnect ? enabled : reconnectBoundary(sourceBaselineMs, enabled);
     const trade = canonicalTrade(payload, wallet, effectiveBoundary);
     if (!trade) {
       const reason = parseReason(payload, wallet, effectiveBoundary, Date.now());
@@ -832,7 +907,7 @@ if (process.argv[2] === 'test-owner1') {
       stats.invalid++;
       return;
     }
-    if (!replay && inReconnectOverlap(payload.timestamp, sourceBaselineMs, enabled)) {
+    if (!bypassRtdsReconnect && inReconnectOverlap(payload.timestamp, sourceBaselineMs, enabled)) {
       const distance_ms = recordOverlap(boundaryStats, payload.timestamp, sourceBaselineMs);
       trace.stage(traceId, 'RECONNECT_OVERLAP_ACCEPTED', {
         reason: 'RECONNECT_OVERLAP_ACCEPTED',
@@ -1385,6 +1460,7 @@ if (process.argv[2] === 'test-owner1') {
         bridge = null;
         bridgeState = 'OFF';
       }
+      maintainPolygonBridge();
       ingressControl.sample({ A: peerA.health(), B: bridge?.health(), BChannel: bridgeState });
     }, 250);
   } else connect();
@@ -1541,6 +1617,7 @@ if (process.argv[2] === 'test-owner1') {
       if (!(await waitUntil(flushed, deadline)) || !canRelease(request))
         throw Error('FAST_HANDOFF_FINAL_FLUSH_UNCONFIRMED');
       ingesting = false;
+      closePolygonBridge();
       handoff.release('RELEASED', { request });
       released = true;
       bridge?.closeChannel();
@@ -1647,6 +1724,7 @@ if (process.argv[2] === 'test-owner1') {
       clearInterval(peerTick);
       peerA?.stop('FAST_SHUTDOWN');
       bridge?.close();
+      closePolygonBridge();
       recovery.close();
       trace.close();
       health(true);

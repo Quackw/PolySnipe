@@ -97,7 +97,7 @@ test('real original SEND-ONCE nested under one fresh SQLite transaction, duplica
     f.close();
   }
 });
-for (const ms of [1999, 2000, 2000.01])
+for (const ms of [1999, 2000, 2000.01, 2001])
   test(`production gate state bound ${ms}ms`, () => {
     const f = fixture();
     try {

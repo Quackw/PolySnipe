@@ -17,7 +17,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:components": "node --test --test-concurrency=1 components/holy-snipe-fast/*.test.mjs components/snipe-rtds-resilient/*.test.mjs components/snipe-v3-combined/*.test.mjs components/snipe-b-receiver/ops/snipe-v3-combined/*.test.mjs components/snipe-b-receiver/ops/snipe-v3-readiness/*.test.mjs",
+    "test:components": "node --test --test-concurrency=1 components/holy-snipe-fast/*.test.mjs components/snipe-rtds-resilient/*.test.mjs components/snipe-v3-combined/*.test.mjs components/snipe-b-receiver/ops/snipe-v3-combined/*.test.mjs components/snipe-b-receiver/ops/snipe-v3-readiness/*.test.mjs components/snipe-polygon-c/*.test.mjs",
     "test:all": "pnpm run lint && pnpm run typecheck && pnpm test && pnpm run build && pnpm run test:components"
   },
   "dependencies": {

@@ -9,6 +9,10 @@ flowchart LR
     B["RTDS input B"] --> Buffer["Private capture store"]
     Buffer -->|Live frames and enabled replay| Bridge["Authenticated B channel"]
     Bridge --> FAST
+    Polygon["Polygon ExchangeV3"] --> C["Independent C process"]
+    C --> Checkpoint["Private chain checkpoint"]
+    C --> CBridge["Authenticated local C channel"]
+    CBridge --> FAST
     FAST --> TG
 ```
 
@@ -18,6 +22,7 @@ flowchart LR
 - [FAST](../components/holy-snipe-fast) handles live RTDS trades. Its [receive workers and delivery gates](../components/snipe-rtds-resilient) limit buffered frames and fence stale delivery claims. The sender releases an owned claim when a check fails before transport. Ambiguous sends keep their SQLite reservation. [Bridge modules](../components/snipe-v3-combined) give both inputs one writer.
 - [The B candidate](../components/snipe-b-receiver) saves eligible events on disk before forwarding. During a channel loss it uses the last known wallet scope for capture. This scope can become outdated while offline. It verifies a signed scope update before resuming live forwarding. With replay enabled on both ends, B resubmits eligible outage events and uncertain queue acknowledgments in capture order. The next replay waits behind live traffic. Without negotiation they remain available for reconciliation.
 - [The V2 menu runtime](../components/snipe-v2-runtime/src) is included as JavaScript because FAST uses its menu, profile resolver and subscription repository.
+- [Polygon C](../components/snipe-polygon-c) supplies Protocol V2 fills to the existing FAST writer over its own private Unix socket. RPC I/O, catch-up, chain checkpoints and fork handling live outside FAST. C authenticates separately from B. A and B retain their current RTDS subscriptions.
 
 The component suite covers bursts, lost channel acknowledgments, queue and state deadlines, duplicate A/B data, and TLS failures. It uses local sockets or simulated network responses. The B capture behavior has been exercised on a local copy. Operational state, historical deliveries and deployment settings are managed separately.
 

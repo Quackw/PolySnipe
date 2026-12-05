@@ -16,6 +16,7 @@ export function startFastBridge({
   getWallets = null,
   healthEnabled = false,
   replayTtlMs = 0,
+  source = 'B',
   slot = null
 }) {
   if (
@@ -28,7 +29,7 @@ export function startFastBridge({
   )
     throw Error('BRIDGE_PATH_INVALID');
   privateDirectory(directory);
-  const socketPath = bridgeSocketPath(directory, slot);
+  const socketPath = bridgeSocketPath(directory, slot, source);
   try {
     fs.lstatSync(socketPath);
     throw Error('BRIDGE_SOCKET_ALREADY_EXISTS');
@@ -39,8 +40,9 @@ export function startFastBridge({
   let channel = null,
     closed = false,
     ownInode = null;
-  const receiver = createBBridgeReceiver({ runId, scopeFingerprint, key, owner, replayTtlMs });
+  const receiver = createBBridgeReceiver({ runId, scopeFingerprint, key, owner, replayTtlMs, source });
   key.fill(0);
+  const state = (value) => onState(source + '_' + value);
   const server = net.createServer((socket) => {
     if (closed || channel) {
       socket.destroy();
@@ -51,15 +53,15 @@ export function startFastBridge({
       receiver,
       getWallets,
       healthEnabled,
-      onState: (value) => onState(value === 'READY' ? 'B_AUTHENTICATED' : 'B_CHANNEL_CLOSED')
+      onState: (value) => state(value === 'READY' ? 'AUTHENTICATED' : 'CHANNEL_CLOSED')
     });
     socket.once('close', () => {
       channel = null;
-      onState('B_DISCONNECTED');
+      state('DISCONNECTED');
     });
-    onState('B_CHANNEL_ACCEPTED');
+    state('CHANNEL_ACCEPTED');
   });
-  server.on('error', () => onState('B_CHANNEL_ERROR'));
+  server.on('error', () => state('CHANNEL_ERROR'));
   const ready = new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(socketPath, () => {
@@ -69,7 +71,7 @@ export function startFastBridge({
         if (!st.isSocket() || st.uid !== process.getuid()) throw Error('BRIDGE_SOCKET_INVALID');
         ownInode = st.ino;
         server.removeListener('error', reject);
-        onState('B_CHANNEL_READY');
+        state('CHANNEL_READY');
         resolve();
       } catch (e) {
         server.close();
@@ -89,7 +91,7 @@ export function startFastBridge({
     } catch (e) {
       if (e.code !== 'ENOENT') throw e;
     }
-    onState('B_CHANNEL_STOPPED');
+    state('CHANNEL_STOPPED');
   }
   return Object.freeze({
     ready,
@@ -97,11 +99,12 @@ export function startFastBridge({
     closeChannel: () => channel?.close(),
     status: () => channel?.status() ?? { state: 'CLOSED' },
     syncScope: (wallets) => channel?.syncScope(wallets) ?? false,
-    health: () => channel?.status().peer_health ?? { state: 'UNKNOWN', reason: 'B_NOT_CONNECTED' }
+    health: () => channel?.status().peer_health ?? { state: 'UNKNOWN', reason: source + '_NOT_CONNECTED' }
   });
 }
 
-export function bridgeSocketPath(directory, slot) {
-  if (![null, '0', '1'].includes(slot)) throw Error('BRIDGE_SLOT_INVALID');
+export function bridgeSocketPath(directory, slot, source = 'B') {
+  if (source === 'C' && slot === null) return path.join(directory, 'polygon-c-ingress.sock');
+  if (source !== 'B' || ![null, '0', '1'].includes(slot)) throw Error('BRIDGE_SLOT_INVALID');
   return path.join(directory, slot === null ? 'rtds-b-ingress.sock' : `rtds-b-ingress-${slot}.sock`);
 }
