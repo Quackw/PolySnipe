@@ -80,7 +80,11 @@ async function observe({ config, directory, store, rpc, duration }) {
   const windowEnd = isShadow ? started + duration : null;
   const bridge = isShadow
     ? openShadow(config, directory)
-    : connectPolygonBridge({ root: process.env.POLYSNIPE_C_FAST_STATE_DIR ?? '', config });
+    : connectPolygonBridge({
+        root: process.env.POLYSNIPE_C_FAST_STATE_DIR ?? '',
+        config,
+        onScope: (row) => console.log(JSON.stringify({ kind: 'C_SCOPE_UPDATE', ...row }))
+      });
   let journal;
   let period;
   let deadline;
@@ -95,13 +99,15 @@ async function observe({ config, directory, store, rpc, duration }) {
   });
   function save() {
     const cursor = store.cursor();
+    const scope = isShadow ? null : bridge.currentScope();
     writePrivateFile(
       path.join(directory, 'health.json'),
       JSON.stringify({
         at_ms: Date.now(),
         started_at_ms: started,
         mode: config.mode,
-        wallet_count: config.wallets.length,
+        wallet_count: scope?.wallets.size ?? config.wallets.length,
+        ...(isShadow ? {} : { scope_version: scope?.version ?? 0, scope_ready: !!scope }),
         ctf_controls: config.ctfControls,
         activation_block: config.block,
         last_processed_block: cursor.number,
@@ -131,6 +137,7 @@ async function observe({ config, directory, store, rpc, duration }) {
       config,
       store,
       rpc,
+      scopeBridge: isShadow ? null : bridge,
       submit: async (envelope, key) => {
         if (reason) throw Error('C_STOPPING');
         return bridge.submit(envelope, key);

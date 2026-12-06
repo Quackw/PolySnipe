@@ -74,11 +74,19 @@ export async function readActivation(rpc) {
   return x;
 }
 
-export function createObserver({ config, store, rpc, submit, report = () => {}, wall = Date.now }) {
-  const wallets = new Set(config.wallets);
+export function createObserver({
+  config,
+  store,
+  rpc,
+  scopeBridge,
+  submit,
+  report = () => {},
+  wall = Date.now
+}) {
+  const initialWallets = new Set(config.wallets);
   const ctfControls = config.mode === 'shadow' && config.ctfControls;
   const addresses = ctfControls ? [EXCHANGE, ...CTF_EXCHANGES] : [EXCHANGE];
-  async function plan(transport) {
+  async function plan(transport, wallets) {
     const head = await recentHeader(transport, 'latest');
     const old = store.cursor();
     if (head.number < old.number) throw new RpcFailure('C_RPC_HEAD_BEHIND_CHECKPOINT');
@@ -113,14 +121,20 @@ export function createObserver({ config, store, rpc, submit, report = () => {}, 
         parent = row;
         frames.push({ header: row, receivedAt: null, actions: [] });
       }
-      const raw = await readLogs(
-        transport,
-        from,
-        to,
-        ctfControls ? addresses : EXCHANGE,
-        [...wallets],
-        () => rangesSplit++
-      );
+      // The old checkpoint schema recorded only the action hash. Consult the
+      // original filter to identify an unresolved legacy attempt in this range.
+      const scanWallets =
+        scopeBridge && store.hasLegacyPending(from, to) ? new Set([...wallets, ...initialWallets]) : wallets;
+      const raw = scanWallets.size
+        ? await readLogs(
+            transport,
+            from,
+            to,
+            ctfControls ? addresses : EXCHANGE,
+            [...scanWallets],
+            () => rangesSplit++
+          )
+        : [];
       const logReadAt = wall();
       const byHash = new Map();
       for (const event of raw) {
@@ -138,7 +152,7 @@ export function createObserver({ config, store, rpc, submit, report = () => {}, 
           !addresses.includes(event.address) ||
           !isHash(event.transactionHash) ||
           event.topics?.[0] !== ORDER_FILLED ||
-          !wallets.has('0x' + String(event.topics[2] ?? '').slice(-40))
+          !scanWallets.has('0x' + String(event.topics[2] ?? '').slice(-40))
         )
           throw new RpcFailure('C_RPC_LOG_FORK_OR_SCOPE_MISMATCH');
         const id = event.address + ':' + event.transactionHash;
@@ -169,7 +183,7 @@ export function createObserver({ config, store, rpc, submit, report = () => {}, 
                 hash,
                 header: frame.header,
                 logHints: hints,
-                wallets,
+                wallets: scanWallets,
                 exchange,
                 onReject: (reason) => notes.push(reason)
               }).map((action) => ({ ...action, protocol: exchange === EXCHANGE ? 'PROTOCOL_V2' : 'CTF_V2' }))
@@ -200,7 +214,17 @@ export function createObserver({ config, store, rpc, submit, report = () => {}, 
   }
 
   async function advance() {
-    const { head, ancestor, frames, remaining, notes, rangesSplit } = await rpc.run(plan);
+    const snapshot = await scopeBridge?.waitForScope();
+    const wallets = snapshot?.wallets ?? initialWallets;
+    function requireCurrentScope() {
+      if (snapshot && scopeBridge.currentScope() !== snapshot) throw Error('C_BRIDGE_SCOPE_CHANGED');
+    }
+    const { head, ancestor, frames, remaining, notes, rangesSplit } = await rpc.run((transport) =>
+      plan(transport, wallets)
+    );
+    // A stale RPC filter may have missed a newly added wallet. Retry from the
+    // persisted cursor before committing any block scanned under that filter.
+    requireCurrentScope();
     const cursor = store.cursor();
     store.maximum('max_head_lag_blocks', head.number - cursor.number);
     if (remaining > config.lagBlocks) store.metric('lag_alerts');
@@ -225,9 +249,16 @@ export function createObserver({ config, store, rpc, submit, report = () => {}, 
         const attemptKey = control ? 'ctf:' + key : key;
         const previous = store.disposition(header, attemptKey);
         if (previous && previous !== 'UNCONFIRMED_ACK') continue;
+        const wallet = envelope.payload.proxyWallet;
+        if (!wallets.has(wallet)) {
+          if (previous === 'UNCONFIRMED_ACK')
+            store.saveOutcome(header, attemptKey, 'ACK_UNCERTAIN_SCOPE_REMOVED');
+          continue;
+        }
         await verifyForAdmission(header);
+        requireCurrentScope();
         const decisionAt = wall();
-        store.intent(header, attemptKey);
+        store.intent(header, attemptKey, wallet);
         const outcome = control ? 'CONTROL_ONLY' : await submit(envelope, key);
         store.saveOutcome(header, attemptKey, outcome);
         report({
@@ -243,7 +274,8 @@ export function createObserver({ config, store, rpc, submit, report = () => {}, 
           outcome
         });
       }
-      store.saveBlock(header);
+      requireCurrentScope();
+      store.saveBlock(header, snapshot ? wallets : null);
     }
     return { head: head.number, processed: store.cursor().number, more: remaining > frames.length };
   }

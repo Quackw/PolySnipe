@@ -11,8 +11,10 @@ import { ensureSchema } from '../snipe-v2-runtime/src/db/schema.js';
 import { canonicalTrade, userActionKey } from './identity.mjs';
 import { validateActivation } from '../snipe-polygon-c/config.mjs';
 import { connectPolygonBridge } from '../snipe-polygon-c/bridge.mjs';
-import { receiptActions } from '../snipe-polygon-c/fills.mjs';
-import { fill, hash, header } from '../snipe-polygon-c/test-fixture.mjs';
+import { openCheckpoint } from '../snipe-polygon-c/checkpoint.mjs';
+import { receiptActions, walletTopic } from '../snipe-polygon-c/fills.mjs';
+import { createObserver } from '../snipe-polygon-c/observe.mjs';
+import { fill, hash, header, mockPolygon, wallet } from '../snipe-polygon-c/test-fixture.mjs';
 
 const fixture = fileURLToPath(new URL('./startup-network-fixture.mjs', import.meta.url));
 const fast = fileURLToPath(new URL('./fast.mjs', import.meta.url));
@@ -223,8 +225,45 @@ function setup(t, ttl = 180_000, recipientIds = [101]) {
     emitA: (slot, envelope) => fs.appendFileSync(mark('a-' + slot), JSON.stringify(envelope) + '\n'),
     owner: () => read('fast-owner.json'),
     ready: (slot) => read('fast-standby-' + slot + '.json')?.phase === 'READY_FOR_HANDOFF',
+    addWallet: (wallet, since) =>
+      dbRun((db) => {
+        db.prepare('INSERT INTO tracked_accounts(proxy_address) VALUES(?)').run(wallet);
+        db.prepare(`
+          INSERT INTO subscriptions(subscriber_id, telegram_chat_id, proxy_address, created_by_user_id, notify_from_ts)
+          SELECT id, telegram_chat_id, ?, telegram_user_id, ? FROM subscribers
+        `).run(wallet, since);
+      }, false),
     removeWallet: (wallet) =>
       dbRun((db) => db.prepare('DELETE FROM subscriptions WHERE proxy_address=?').run(wallet), false)
+  };
+}
+
+function setupC(t, root, { initialWallets = wallets, confirmations = 1 } = {}) {
+  const directory = path.join(root, 'polygon-c-private');
+  fs.mkdirSync(directory, { mode: 0o700 });
+  fs.writeFileSync(path.join(directory, 'bridge.key'), Buffer.alloc(32, 2), { mode: 0o600 });
+  const config = validateActivation({
+    version: 1,
+    mode: 'live',
+    run_id: 'polygon-c-abc-fixture',
+    activation_block: 100,
+    activation_hash: hash(100),
+    wallets: initialWallets,
+    confirmations,
+    window: 4,
+    lag_blocks: 32
+  });
+  fs.writeFileSync(path.join(directory, 'activation.json'), JSON.stringify(config.record), { mode: 0o600 });
+  const diagnostics = [];
+  const c = connectPolygonBridge({ root, config, onScope: (row) => diagnostics.push(row) });
+  t.after(() => c.close());
+  return {
+    c,
+    config,
+    diagnostics,
+    directory,
+    env: { FAST_POLYGON_C_ENABLED: '1', FAST_POLYGON_C_STATE_DIR: directory },
+    socket: path.join(directory, 'polygon-c-ingress.sock')
   };
 }
 
@@ -250,29 +289,10 @@ test(
   { timeout: 25000 },
   async (t) => {
     const h = setup(t, 180000, [101, 102]);
-    const cDir = path.join(h.root, 'polygon-c-private');
-    fs.mkdirSync(cDir, { mode: 0o700 });
-    fs.writeFileSync(path.join(cDir, 'bridge.key'), Buffer.alloc(32, 2), { mode: 0o600 });
-    const config = validateActivation({
-      version: 1,
-      mode: 'live',
-      run_id: 'polygon-c-abc-fixture',
-      activation_block: 100,
-      activation_hash: hash(100),
-      wallets,
-      confirmations: 2,
-      window: 4,
-      lag_blocks: 32
-    });
-    fs.writeFileSync(path.join(cDir, 'activation.json'), JSON.stringify(config.record), { mode: 0o600 });
-    const fast = h.start('0', false, { FAST_POLYGON_C_ENABLED: '1', FAST_POLYGON_C_STATE_DIR: cDir });
+    const { c, env, socket } = setupC(t, h.root, { confirmations: 2 });
+    const fast = h.start('0', false, env);
     h.startB();
-    await h.until(
-      () => h.owner()?.bridge_ok && fs.existsSync(path.join(cDir, 'polygon-c-ingress.sock')),
-      'A, B and C sockets are ready'
-    );
-    const c = connectPolygonBridge({ root: h.root, config });
-    t.after(() => c.close());
+    await h.until(() => h.owner()?.bridge_ok && fs.existsSync(socket), 'A, B and C sockets are ready');
     h.dbRun((db) => {
       const cache = db.prepare('INSERT INTO market_metadata_cache VALUES (?,?,?)');
       const metadata = JSON.stringify({
@@ -369,16 +389,136 @@ test(
     assert.equal(h.audit().filter((row) => row.kind === 'SEND_START').length, 16);
     assert.ok(isState(unknown.key, 'DELIVERY_UNKNOWN'));
     fs.writeFileSync(path.join(h.root, 'POLYGON_C_DISABLED'), '', { mode: 0o600 });
-    await h.until(
-      () => !fs.existsSync(path.join(cDir, 'polygon-c-ingress.sock')),
-      'C marker closes its socket'
-    );
+    await h.until(() => !fs.existsSync(socket), 'C marker closes its socket');
     await assert.rejects(c.submit(sourceFrames(725).polygon), /C_BRIDGE_UNAVAILABLE|C_QUEUE_ACK_UNCERTAIN/);
     const afterDisable = sourceFrames(726);
     h.emitB(afterDisable.rtds);
     await h.until(() => isState(afterDisable.key, 'DELIVERED'), 'B delivery works with C disabled');
     assert.equal(h.audit().filter((row) => row.kind === 'SEND_START').length, 18);
     assert.ok(!fast.output.includes('UNEXPECTED_NETWORK_IN_FAST_STARTUP_FIXTURE'));
+    onlyOnePoller(h.audit());
+  }
+);
+
+test(
+  'live Polygon scope follows SQLite subscriptions and the FAST handoff without rewinding C',
+  { timeout: 30000 },
+  async (t) => {
+    const h = setup(t);
+    const { c, config, diagnostics, directory, env, socket } = setupC(t, h.root, {
+      initialWallets: [wallets[0]]
+    });
+    const checkpoint = openCheckpoint(directory, config, { initialize: true });
+    t.after(() => checkpoint.close());
+    const now = Math.floor(Date.now() / 1000) - 5;
+    const added = wallet(3);
+    h.dbRun((db) => {
+      db.exec(`
+        CREATE TABLE rtds_legacy_fences (
+          event_key TEXT, chat_id INTEGER, wallet TEXT, source_timestamp INTEGER, before_ms INTEGER
+        )
+      `);
+      db.prepare('INSERT INTO rtds_legacy_fences VALUES (?, ?, ?, ?, ?)').run(
+        'synthetic-legacy',
+        101,
+        added,
+        now + 2,
+        (now + 3) * 1000
+      );
+    }, false);
+    const old = h.start('0', false, env);
+    h.startB();
+    await h.until(() => h.owner()?.bridge_ok && fs.existsSync(socket), 'both inputs and C are ready');
+    const chain = mockPolygon();
+    const acks = [];
+    const observer = createObserver({
+      config,
+      store: checkpoint,
+      rpc: chain.rpc,
+      scopeBridge: c,
+      async submit(envelope, key) {
+        const outcome = await c.submit(envelope);
+        acks.push({ id: envelope.payload.transactionHash, key, outcome });
+        return outcome;
+      }
+    });
+    const block = (n) => ({ ...header(n), timestamp: now + n - 101 });
+    const reconnected = wallet(4);
+    chain.add(block(101), { wallet: added, n: 801 });
+    chain.add(block(102));
+    assert.equal((await observer.advance()).processed, 101);
+    assert.deepEqual([...c.currentScope().wallets], wallets);
+    assert.deepEqual(acks, []);
+
+    h.addWallet(added, now + 2);
+    await h.until(() => c.currentScope()?.wallets.has(added), 'FAST pushes a new wallet on the same session');
+    assert.equal(c.currentScope().version, 2, JSON.stringify(diagnostics) + '\n' + old.output);
+    chain.add(block(102), { wallet: added, n: 802 });
+    chain.add(block(103), { wallet: added, n: 803 });
+    chain.add(block(104), { wallet: added, n: 804 });
+    chain.add(block(105));
+    assert.equal((await observer.advance()).processed, 104);
+    assert.deepEqual(
+      acks.map(({ id, outcome }) => [id, outcome]),
+      [
+        [hash(802), 'REJECTED'],
+        [hash(803), 'BLOCKED'],
+        [hash(804), 'ACCEPTED']
+      ]
+    );
+    const admitted = h.queue().find((row) => row.action_key === acks[2].key);
+    assert.ok(['PENDING', 'DELIVERED'].includes(admitted?.state));
+    assert.ok(acks.slice(0, 2).every(({ key }) => !h.queue().some((row) => row.action_key === key)));
+    assert.deepEqual(
+      chain.ranges.map(({ from }) => from),
+      [101, 102]
+    );
+
+    h.removeWallet(added);
+    await h.until(() => c.currentScope()?.wallets.has(added) === false, 'FAST pushes the removal');
+    chain.add(block(105), { wallet: added, n: 805 });
+    chain.add(block(106));
+    assert.equal((await observer.advance()).processed, 105);
+    assert.equal(acks.length, 3);
+    assert.ok(!chain.ranges.at(-1).wallets.includes(walletTopic(added)));
+
+    const disabled = path.join(h.root, 'POLYGON_C_DISABLED');
+    fs.writeFileSync(disabled, '', { mode: 0o600 });
+    await h.until(() => !c.currentScope() && !fs.existsSync(socket), 'previous C session has ended');
+    h.addWallet(reconnected, now);
+    chain.add(block(106), { wallet: reconnected, n: 806 });
+    chain.add(block(107));
+    await assert.rejects(observer.advance(), /C_BRIDGE_UNAVAILABLE/);
+    assert.equal(checkpoint.cursor().number, 105);
+    const next = h.start('1', true, env);
+    await h.until(() => h.ready('1'), 'candidate FAST is ready for handoff');
+    const request = h.request('1');
+    assert.deepEqual(await request.done, { code: 0, signal: null }, request.output);
+    await h.until(() => /FAST_HANDOFF_COMMITTED/.test(next.output), 'new FAST owns the queue');
+    assert.deepEqual(await old.done, { code: 0, signal: null }, old.output);
+    fs.unlinkSync(disabled);
+    await h.until(() => fs.existsSync(socket), 'new owner has opened its C socket');
+    assert.equal((await observer.advance()).processed, 106);
+    assert.equal(c.currentScope().version, 1);
+    assert.deepEqual([...c.currentScope().wallets], [...wallets, reconnected]);
+    assert.deepEqual(
+      acks.map(({ id }) => id),
+      [hash(802), hash(803), hash(804), hash(806)]
+    );
+    assert.equal(acks[3].outcome, 'ACCEPTED');
+    assert.deepEqual(
+      diagnostics.map((row) => [row.scope_version, row.wallet_count]),
+      [
+        [1, 2],
+        [2, 3],
+        [3, 2],
+        [1, 3]
+      ]
+    );
+    for (const row of diagnostics) {
+      assert.deepEqual(Object.keys(row).sort(), ['scope_fingerprint', 'scope_version', 'wallet_count']);
+      assert.match(row.scope_fingerprint, /^[a-f0-9]{64}$/);
+    }
     onlyOnePoller(h.audit());
   }
 );

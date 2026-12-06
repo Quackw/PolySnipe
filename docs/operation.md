@@ -47,11 +47,15 @@ Watch `fast-owner.json`, `fast-standby-0.json` / `fast-standby-1.json`, `health.
 
 ## Polygon input C
 
-C is an opt-in process with an independent SQLite cursor and a private authenticated Unix socket to FAST. It requires resilient mode in FAST. The socket opens only while the active owner can claim sends. When a handoff releases that owner, C retains its cursor and reconnects to the new owner. The B protocol and route remain available.
+C is an opt-in process with an independent SQLite cursor and a private authenticated Unix socket to FAST. It requires resilient mode in FAST. The socket opens only while the active owner can claim sends. FAST reads its current active wallets from `state.db` when C authenticates and publishes another signed snapshot whenever the set changes.
+
+Live C takes its RPC filter from the signed snapshot. It keeps the existing activation record for authentication and the block boundary. Additions and removals require no config edit or restart. When C loses its channel or receives an invalid scope frame, it waits for a newly authenticated snapshot before advancing the cursor. An authenticated empty set advances the cursor without requesting trade logs. Scope changes may restart an uncommitted scan. The persisted cursor and per-recipient `notify_from_ts` still fence historical events.
+
+Check `C_SCOPE_UPDATE` in the C journal for the session's `scope_version`, `wallet_count` and `scope_fingerprint`. The revision starts at 1 with each new nonce. `health.json` reports `scope_ready` and the current version. If a wallet leaves scope while its queue ACK is unresolved, C records `ACK_UNCERTAIN_SCOPE_REMOVED` for reconciliation. FAST's send ledger and reservations are authoritative for Telegram delivery.
 
 ### Configuration and pilot
 
-1. Create a fresh state directory at an absolute path outside the Git checkout with mode `0700` under the operator's staging account. Save `scope.json` with mode `0600`. Set `wallets` to the approved public addresses in lowercase. The optional integer settings are `confirmations` (0–64, starting value 2), `window` (1–32 blocks, default 12) and `lag_blocks` (default 32). Membership in this file bounds the wallets C searches. FAST's current subscriptions and recipient cutoffs still decide admission. Expanding the capture scope takes a new explicit activation.
+1. Create a fresh state directory at an absolute path outside the Git checkout with mode `0700` under the operator's staging account. Save `scope.json` with mode `0600`. Set `wallets` to the approved public addresses in lowercase. The optional integer settings are `confirmations` (0–64, starting value 2), `window` (1–32 blocks, default 12) and `lag_blocks` (default 32). Shadow uses this wallet list for the entire run. Live uses it in its initial activation identity and synchronizes its runtime scope from FAST.
 2. In the private process environment set `POLYSNIPE_C_ENABLE=1`, `POLYSNIPE_C_STATE_DIR` and `POLYSNIPE_C_MODE=shadow`. Set `POLYSNIPE_C_RPC_PRIMARY_HTTPS`, `POLYSNIPE_C_RPC_PRIMARY_WSS`, `POLYSNIPE_C_RPC_SECONDARY_HTTPS` and `POLYSNIPE_C_RPC_SECONDARY_WSS` for two different Polygon providers. Keep keys and authenticated URLs in this environment. The two providers must return the same activation block hash on chain 137.
 3. Under that state directory, put the isolated FAST snapshot in `fast-copy/state.db`. Include its private `fast-copy/send-once-canary.json` and `fast-copy/shadow-copy.json` with `isolated: true` and the copied `owner_ids`. Use SQLite backup for a consistent copy. Shadow invokes the real admission and SEND-ONCE logic against this snapshot. It has no Telegram sender or live socket. For synthetic recipients use distinct fixtures and report that scope.
 4. Run `node components/snipe-polygon-c/main.mjs activate`, then `node components/snipe-polygon-c/main.mjs run`. The activation record and checkpoint are created once. Sandbox copies for 0, 1 and 2 confirmations can use the same pinned block and separate directories and databases. `POLYSNIPE_C_SHADOW_DURATION_MS` selects a 12–24 hour window with a short final catch-up. The private health and observation files preserve the cursor, timing stages, scope counts and queue decisions. The shadow-only `ctf_controls` setting is enabled by default. Those read-only observations are kept out of the queue.
@@ -63,10 +67,18 @@ An action qualified at 0 confirmations can already be queued when a fork appears
 
 ### Controlled live activation and rollback
 
-1. After the pilot passes, verify the tested commit and back up FAST with SQLite's consistent backup mechanism. Rehearse the normal FAST cutover on an isolated copy and preserve the active writer lock, delivery state and B route. Choose the smallest approved capture scope.
+1. After the pilot passes, verify the tested commit and back up FAST with SQLite's consistent backup mechanism. Rehearse the normal FAST cutover on an isolated copy and preserve the active writer lock, delivery state and B route. Review the active wallet set that FAST will publish to live C.
 2. Under the FAST service user, create a new private C state directory with `POLYSNIPE_C_MODE=live`. Run `activate` with both Polygon providers reachable and record the resulting `activation_block`. C considers only higher blocks. For the local bridge create `polygon-c-private/` under the FAST state directory with mode `0700` and a dedicated random 32-byte `bridge.key` with mode `0600`. Keep the same service UID for the socket and private-state checks. Give the C service write access only to its own directory.
 3. Set `FAST_POLYGON_C_ENABLED=1` and `FAST_POLYGON_C_STATE_DIR` in the candidate FAST environment. Set `POLYSNIPE_C_FAST_STATE_DIR` for C. Follow the existing controlled FAST handoff procedure for that candidate. Confirm A/B readiness and that C authenticates on its separate socket. Keep REDEEM and recovery off. Review a new BUY and SELL from the activated scope and verify one Telegram acknowledgement per recipient.
 4. To roll back C, create `POLYGON_C_DISABLED` under the FAST state directory and stop the C process. FAST stops accepting C frames. Keep the current FAST database, pending rows, reservations and `DELIVERY_UNKNOWN` records. If the FAST build also needs rollback, use the verified handoff with that same current database. A new C activation uses a new private checkpoint and current block.
+
+### Upgrade an existing live C
+
+Verify both build hashes, back up FAST and C consistently, and check the current activation block, cursor and `confirmations`. For an existing Netcup run with one confirmation, keep that value, the private activation record, socket key and current checkpoint.
+
+1. Stage both entry points in a fresh release directory. Switch only the C process to the new build with the same private state and run command. It can authenticate to the old FAST and use its signed scope while the standby is prepared.
+2. Promote the new FAST through the normal handoff. C pauses checkpoint advancement while disconnected and resumes after the new owner signs the current wallet set. Verify A/B readiness, B replay, `scope_ready=true`, the wallet count and a cursor near `head - confirmations`.
+3. Verify one ACK per live action and recipient, with no new `DELIVERY_UNKNOWN`. If C needs to be halted, use its disable marker. Keep the current databases for any FAST rollback. Use the existing C run and cursor when resuming this deployment.
 
 ## Systemd
 
