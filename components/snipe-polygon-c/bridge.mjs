@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createFastBridgeOwner } from '../snipe-v3-combined/fast-bridge-owner.mjs';
 import { bridgeSocketPath, startFastBridge } from '../snipe-v3-combined/fast-bridge-server.mjs';
@@ -12,7 +13,7 @@ import { isHash } from './fills.mjs';
 const bridgeDirectory = (root) => path.join(root, 'polygon-c-private');
 const socketPath = (root) => bridgeSocketPath(bridgeDirectory(root), null, 'C');
 
-export function startPolygonBridge({ root, config, isReady, activeWallets, dispatch, onState }) {
+export function startPolygonBridge({ root, config, isReady, getWallets, isWalletActive, dispatch, onState }) {
   if (config.mode !== 'live' || !isReady()) throw Error('C_LIVE_BRIDGE_NOT_READY');
   const directory = bridgeDirectory(root);
   privateDirectory(directory);
@@ -26,7 +27,6 @@ export function startPolygonBridge({ root, config, isReady, activeWallets, dispa
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  const scope = new Set(config.wallets);
   const owner = createFastBridgeOwner({
     source: 'C',
     scopeFingerprint: config.fingerprint,
@@ -38,7 +38,7 @@ export function startPolygonBridge({ root, config, isReady, activeWallets, dispa
         !Number.isSafeInteger(envelope.block_number) ||
         envelope.block_number <= config.block ||
         !isHash(envelope.block_hash) ||
-        !scope.has(envelope.payload?.proxyWallet)
+        !isWalletActive(envelope.payload?.proxyWallet)
       )
         return [];
       return dispatch(envelope);
@@ -52,11 +52,11 @@ export function startPolygonBridge({ root, config, isReady, activeWallets, dispa
     keyPath: path.join(directory, 'bridge.key'),
     owner,
     onState,
-    getWallets: () => activeWallets().filter((wallet) => scope.has(wallet))
+    getWallets
   });
 }
 
-export function connectPolygonBridge({ root, config }) {
+export function connectPolygonBridge({ root, config, onScope = () => {} }) {
   if (config.mode !== 'live' || !path.isAbsolute(root)) throw Error('C_LIVE_BRIDGE_NOT_READY');
   const dir = bridgeDirectory(root);
   let channel = null;
@@ -80,42 +80,59 @@ export function connectPolygonBridge({ root, config }) {
     } finally {
       key.fill(0);
     }
-    const next = { scopeReady: false };
+    const next = { scope: null };
     next.relay = createBRelay({
       stream: net.createConnection(socket),
       producer,
       wallets: config.wallets,
       maxQueue: 1,
-      onScope: () => {
-        next.scopeReady = true;
+      onScope(wallets, revision) {
+        next.scope = {
+          wallets: new Set(wallets),
+          version: revision
+        };
+        onScope({
+          scope_version: revision,
+          wallet_count: wallets.length,
+          scope_fingerprint: createHash('sha256').update(JSON.stringify(wallets)).digest('hex')
+        });
       }
     });
     return next;
   }
-  return {
-    async submit(envelope) {
-      if (closed) throw Error('C_BRIDGE_CLOSED');
-      if (!channel || channel.relay.status().state === 'CLOSED') {
-        try {
-          channel = connect();
-        } catch {
-          throw Error('C_BRIDGE_UNAVAILABLE');
-        }
-      }
-      const opened = channel;
-      const deadline = performance.now() + 2000;
-      while (
-        !closed &&
-        !opened.scopeReady &&
-        opened.relay.status().state !== 'CLOSED' &&
-        performance.now() < deadline
-      )
-        await delay(10);
-      if (closed || !opened.scopeReady || opened.relay.status().state !== 'READY') {
-        opened.relay.close();
+  function currentScope() {
+    return !closed && channel?.relay.status().state === 'READY' ? channel.scope : null;
+  }
+  async function waitForScope() {
+    if (closed) throw Error('C_BRIDGE_CLOSED');
+    if (!channel || channel.relay.status().state === 'CLOSED') {
+      try {
+        channel = connect();
+      } catch {
         throw Error('C_BRIDGE_UNAVAILABLE');
       }
-      const ack = await opened.relay.enqueue(envelope);
+    }
+    const opened = channel;
+    const deadline = performance.now() + 2000;
+    while (
+      !closed &&
+      !opened.scope &&
+      opened.relay.status().state !== 'CLOSED' &&
+      performance.now() < deadline
+    )
+      await delay(10);
+    if (!currentScope() || opened !== channel) {
+      opened.relay.close();
+      throw Error('C_BRIDGE_UNAVAILABLE');
+    }
+    return opened.scope;
+  }
+  return {
+    currentScope,
+    waitForScope,
+    async submit(envelope) {
+      if (!currentScope()) await waitForScope();
+      const ack = await channel.relay.enqueue(envelope);
       if (ack.status === 'REJECTED' && ack.reason === 'OUTSIDE_FROZEN_SCOPE') return 'REJECTED';
       if (!ack.ready || !ack.owner_status) throw Error('C_QUEUE_ACK_UNCERTAIN');
       return ack.owner_status;

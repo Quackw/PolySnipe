@@ -7,7 +7,16 @@ import {
 } from '../snipe-v3-combined/private-files.mjs';
 
 export const FORK_HISTORY = 256;
-const outcomes = ['ACCEPTED', 'DUPLICATE', 'BLOCKED', 'REJECTED', 'ALREADY_COMMITTED', 'CONTROL_ONLY'];
+const scopeRemovedOutcome = 'ACK_UNCERTAIN_SCOPE_REMOVED';
+const outcomes = [
+  'ACCEPTED',
+  'DUPLICATE',
+  'BLOCKED',
+  'REJECTED',
+  'ALREADY_COMMITTED',
+  'CONTROL_ONLY',
+  scopeRemovedOutcome
+];
 
 function privateSqlite(file, create) {
   if (create) createPrivateFile(file);
@@ -64,6 +73,15 @@ export function openCheckpoint(directory, activation, { initialize = false } = {
     const get = db.prepare('SELECT number, hash, timestamp FROM checkpoint WHERE id=1 AND policy=?');
     const cursor = () => get.get(activation.fingerprint);
     if (!cursor() || cursor().number < activation.block) throw Error('C_CHECKPOINT_POLICY_MISMATCH');
+    // Keep the old attempts layout so a previous release can reopen this DB.
+    db.pragma('foreign_keys = ON');
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS pending_wallets (
+        hash TEXT NOT NULL, action TEXT NOT NULL, wallet TEXT NOT NULL,
+        PRIMARY KEY (hash, action),
+        FOREIGN KEY (hash, action) REFERENCES attempts(hash, action) ON DELETE CASCADE
+      )
+    `);
     const update = db.prepare('UPDATE checkpoint SET number=?,hash=?,timestamp=? WHERE id=1');
     const block = db.prepare('INSERT INTO blocks VALUES (?, ?, ?)');
     const addMetric = db.prepare(`
@@ -71,26 +89,42 @@ export function openCheckpoint(directory, activation, { initialize = false } = {
     `);
     const metric = (kind, count = 1) => addMetric.run(kind, count);
     const insertIntent = db.prepare("INSERT OR IGNORE INTO attempts VALUES (?, ?, ?, 'UNCONFIRMED_ACK')");
+    const insertWallet = db.prepare('INSERT OR IGNORE INTO pending_wallets VALUES (?, ?, ?)');
+    const forgetWallet = db.prepare('DELETE FROM pending_wallets WHERE hash=? AND action=?');
+    const intent = db.transaction((header, key, wallet) => {
+      insertIntent.run(header.number, header.hash, key);
+      insertWallet.run(header.hash, key, wallet);
+    });
     const disposition = db.prepare('SELECT outcome FROM attempts WHERE hash=? AND action=?');
     const updateOutcome = db.prepare(
       "UPDATE attempts SET outcome=? WHERE hash=? AND action=? AND outcome='UNCONFIRMED_ACK'"
     );
-    const saveOutcome = db.transaction((header, key, outcome) => {
+    const pending = db.prepare(`
+      SELECT a.action, w.wallet FROM attempts a LEFT JOIN pending_wallets w USING (hash, action)
+      WHERE a.block=? AND a.hash=? AND a.outcome='UNCONFIRMED_ACK'
+    `);
+    const legacyPending = db.prepare(`
+      SELECT 1 FROM attempts a LEFT JOIN pending_wallets w USING (hash, action)
+      WHERE a.block BETWEEN ? AND ? AND a.outcome='UNCONFIRMED_ACK' AND w.wallet IS NULL LIMIT 1
+    `);
+    function resolveAttempt(header, key, outcome) {
       if (!outcomes.includes(outcome)) throw Error('C_QUEUE_ACK_INVALID');
       if (updateOutcome.run(outcome, header.hash, key).changes !== 1)
         throw Error('C_CHECKPOINT_ACK_NO_INTENT');
+      forgetWallet.run(header.hash, key);
       metric('queue_' + outcome.toLowerCase());
-    });
-    const saveBlock = db.transaction((header) => {
+    }
+    const saveOutcome = db.transaction(resolveAttempt);
+    const saveBlock = db.transaction((header, liveWallets) => {
       const previous = cursor();
       if (header.number !== previous.number + 1 || header.parentHash !== previous.hash)
         throw Error('C_CHECKPOINT_NONCONTIGUOUS');
-      if (
-        db
-          .prepare("SELECT 1 FROM attempts WHERE block=? AND hash=? AND outcome='UNCONFIRMED_ACK' LIMIT 1")
-          .get(header.number, header.hash)
-      )
-        throw Error('C_CHECKPOINT_ACK_PENDING');
+      for (const row of pending.all(header.number, header.hash)) {
+        if (!liveWallets || !row.wallet || liveWallets.has(row.wallet))
+          throw Error('C_CHECKPOINT_ACK_PENDING');
+        // Scope removal cannot tell us if the old submission reached FAST.
+        resolveAttempt(header, row.action, scopeRemovedOutcome);
+      }
       block.run(header.number, header.hash, header.timestamp);
       update.run(header.number, header.hash, header.timestamp);
       const before = header.number - FORK_HISTORY;
@@ -139,10 +173,11 @@ export function openCheckpoint(directory, activation, { initialize = false } = {
     return {
       cursor,
       ancestors: () => db.prepare('SELECT number,hash,timestamp FROM blocks ORDER BY number DESC').all(),
-      intent: (header, key) => insertIntent.run(header.number, header.hash, key),
+      intent: (header, key, wallet) => intent.immediate(header, key, wallet),
       disposition: (header, key) => disposition.get(header.hash, key)?.outcome ?? null,
+      hasLegacyPending: (from, to) => !!legacyPending.get(from, to),
       saveOutcome: (header, key, outcome) => saveOutcome.immediate(header, key, outcome),
-      saveBlock: (header) => saveBlock.immediate(header),
+      saveBlock: (header, liveWallets) => saveBlock.immediate(header, liveWallets),
       rewind: (ancestor) => rewind.immediate(ancestor),
       discardForkAttempts: (header) => discardForkAttempts.immediate(header),
       metric,

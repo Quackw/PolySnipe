@@ -567,10 +567,8 @@ if (process.argv[2] === 'test-owner1') {
     bridge = null,
     bridgeState = 'OFF';
   let polygonBridge = null;
-  let polygonConfig = null;
   let polygonState = 'OFF';
   let polygonRetryAt = 0;
-  const polygonWallets = () => getBridgeWallets().filter((wallet) => polygonConfig?.wallets.includes(wallet));
   getBridgeWallets = () => [...watched].sort();
   onBridgeState = (value) => {
     bridgeState = value;
@@ -602,7 +600,7 @@ if (process.argv[2] === 'test-owner1') {
           canonical = JSON.stringify(wallets);
         if (canonical !== lastPublishedWallets) {
           bridge?.syncScope(wallets);
-          polygonBridge?.syncScope(polygonWallets());
+          polygonBridge?.syncScope(wallets);
           lastPublishedWallets = canonical;
         }
       } catch {
@@ -700,12 +698,17 @@ if (process.argv[2] === 'test-owner1') {
         return;
       }
       if (polygonBridge || Date.now() < polygonRetryAt) return;
-      polygonConfig = readActivationFile(process.env.FAST_POLYGON_C_STATE_DIR ?? '');
+      const config = readActivationFile(process.env.FAST_POLYGON_C_STATE_DIR ?? '');
       const endpoint = startPolygonBridge({
         root: ROOT,
-        config: polygonConfig,
+        config,
         isReady: polygonReady,
-        activeWallets: polygonWallets,
+        getWallets() {
+          refreshRecipients();
+          if (!polygonReady()) throw Error('C_LIVE_BRIDGE_NOT_READY');
+          return getBridgeWallets();
+        },
+        isWalletActive: (wallet) => watched.has(wallet),
         onState: (state) => {
           polygonState = state;
         },

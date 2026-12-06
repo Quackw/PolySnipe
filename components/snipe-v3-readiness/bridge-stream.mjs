@@ -94,13 +94,16 @@ export function serveBChannel({
           finish(r.reason);
           return;
         }
+        // Resolve the initial snapshot before enabling unsolicited updates.
+        // Its reader may refresh subscriptions and publish through syncScope().
+        const scope = getWallets && receiver.scopeUpdate(getWallets());
         clearTimeout(timer);
         state = 'READY';
         try {
           onState('READY');
         } catch {}
         send(stream, { kind: 'READY' });
-        if (getWallets) send(stream, receiver.scopeUpdate(getWallets()));
+        if (scope) send(stream, scope);
         if (healthEnabled) {
           heartbeat();
           healthTimer = setInterval(heartbeat, HEALTH_PERIOD_MS);
@@ -241,11 +244,11 @@ export function createBRelay({
         return;
       }
       if (state === 'READY' && frame?.kind === 'SCOPE_UPDATE') {
-        producer.receiveScope(frame, (values, ttlMs) => {
+        const { revision } = producer.receiveScope(frame, (values, ttlMs) => {
           replayTtlMs = ttlMs;
-          onScope(values);
           allowed = new Set(values);
         });
+        onScope([...allowed], revision);
         return;
       }
       if (state === 'READY' && frame?.kind === 'HEALTH_CHALLENGE' && getHealth) {
